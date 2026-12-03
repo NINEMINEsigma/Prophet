@@ -635,6 +635,13 @@
       }[turn.status];
       const statusLabel = element("span", "status", status);
       if (status) meta.append(statusLabel);
+      if (turn.hasCalls && !running) {
+        const calls = element("button", "subtle", "Calls");
+        calls.type = "button";
+        calls.setAttribute("aria-label", "View model calls for this reply");
+        calls.addEventListener("click", () => send("model-calls", { id: turn.id }));
+        meta.append(calls);
+      }
       if (turn.answer && !running) {
         const copy = element("button", "subtle", "Copy");
         copy.type = "button";

@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AgentTrace, ToolActivity } from "./agent/run";
+import type { CallPayload, ModelCall, ModelCallKind } from "./call-record";
 import type { Model } from "./models";
 import type { Message, Usage } from "./provider";
 
@@ -26,6 +27,7 @@ export interface Turn {
   modelLabel: string;
   status: "running" | "complete" | "cancelled" | "failed" | "interrupted";
   error?: string;
+  hasCalls?: boolean;
 }
 
 export interface TurnTarget {
@@ -42,6 +44,8 @@ type Call = {
   duration: number;
 };
 
+export type ModelCallSummary = ModelCall & { kind: ModelCallKind; sequence: number; turn?: string };
+
 export class Store {
   private readonly db: DatabaseSync;
 
@@ -52,31 +56,40 @@ export class Store {
       this.db.exec("PRAGMA busy_timeout = 1500; PRAGMA foreign_keys = ON;");
       this.transaction(() => {
         const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
-        if (version === 3) return;
+        if (version === 4) return;
         if (version === 1 || version === 2) {
-          this.db.exec("ALTER TABLE turns ADD COLUMN agent TEXT; PRAGMA user_version = 3;");
-          return;
+          this.db.exec("ALTER TABLE turns ADD COLUMN agent TEXT;");
+        } else if (version === 0) {
+          this.db.exec(`
+            CREATE TABLE models (id TEXT PRIMARY KEY, definition TEXT NOT NULL) STRICT;
+            CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+            CREATE TABLE conversations (
+              id TEXT PRIMARY KEY, workspace TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL
+            ) STRICT;
+            CREATE INDEX conversations_workspace ON conversations(workspace, updated DESC);
+            CREATE TABLE turns (
+              id TEXT PRIMARY KEY, conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+              sequence INTEGER NOT NULL, question TEXT NOT NULL, attachment TEXT, agent TEXT, answer TEXT NOT NULL DEFAULT '',
+              modelLabel TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
+              input INTEGER, output INTEGER, cached INTEGER, cacheWrite INTEGER, duration INTEGER,
+              UNIQUE (conversation, sequence)
+            ) STRICT;
+            CREATE TABLE calls (
+              id INTEGER PRIMARY KEY, kind TEXT NOT NULL, modelLabel TEXT NOT NULL, status TEXT NOT NULL,
+              input INTEGER, output INTEGER, cached INTEGER, cacheWrite INTEGER, duration INTEGER NOT NULL
+            ) STRICT;
+          `);
+        } else if (version !== 3) {
+          throw new Error("This Prophet database uses an unsupported schema version.");
         }
-        if (version !== 0) throw new Error("This Prophet database uses an unsupported schema version.");
         this.db.exec(`
-          CREATE TABLE models (id TEXT PRIMARY KEY, definition TEXT NOT NULL) STRICT;
-          CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-          CREATE TABLE conversations (
-            id TEXT PRIMARY KEY, workspace TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL
+          CREATE TABLE model_call_details (
+            sequence INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL, turn TEXT REFERENCES turns(id) ON DELETE CASCADE,
+            summary TEXT NOT NULL, payload TEXT
           ) STRICT;
-          CREATE INDEX conversations_workspace ON conversations(workspace, updated DESC);
-          CREATE TABLE turns (
-            id TEXT PRIMARY KEY, conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-            sequence INTEGER NOT NULL, question TEXT NOT NULL, attachment TEXT, agent TEXT, answer TEXT NOT NULL DEFAULT '',
-            modelLabel TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
-            input INTEGER, output INTEGER, cached INTEGER, cacheWrite INTEGER, duration INTEGER,
-            UNIQUE (conversation, sequence)
-          ) STRICT;
-          CREATE TABLE calls (
-            id INTEGER PRIMARY KEY, kind TEXT NOT NULL, modelLabel TEXT NOT NULL, status TEXT NOT NULL,
-            input INTEGER, output INTEGER, cached INTEGER, cacheWrite INTEGER, duration INTEGER NOT NULL
-          ) STRICT;
-          PRAGMA user_version = 3;
+          CREATE INDEX model_call_details_turn ON model_call_details(turn, sequence DESC);
+          PRAGMA user_version = 4;
         `);
       });
     } catch (error) {
@@ -159,14 +172,16 @@ export class Store {
 
   turns(conversation: string, limit = -1): Turn[] {
     return this.db.prepare(`
-      SELECT id, question, attachment, agent, answer, modelLabel, status, error FROM (
+      SELECT id, question, attachment, agent, answer, modelLabel, status, error,
+        EXISTS(SELECT 1 FROM model_call_details WHERE turn = recent.id) AS hasCalls FROM (
         SELECT id, question, attachment, agent, answer, modelLabel, status, error, sequence
         FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT ?
-      ) ORDER BY sequence
-    `).all(conversation, limit).map(({ agent, ...row }) => ({
+      ) AS recent ORDER BY sequence
+    `).all(conversation, limit).map(({ agent, hasCalls, ...row }) => ({
       ...(row as unknown as Turn),
       attachment: decodeAttachment(row.attachment), activity: turnActivity(decodeAgent(agent)),
       error: row.error === null ? undefined : String(row.error),
+      ...(hasCalls ? { hasCalls: true } : {}),
     }));
   }
 
@@ -270,6 +285,35 @@ export class Store {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(call.kind, call.modelLabel, call.status, call.usage.input ?? null, call.usage.output ?? null,
       call.usage.cached ?? null, call.usage.cacheWrite ?? null, call.duration);
+  }
+
+  recordModelCall(kind: ModelCallKind, call: ModelCall, payload?: CallPayload, turn?: string) {
+    this.db.prepare(`
+      INSERT INTO model_call_details (id, kind, turn, summary, payload)
+      SELECT ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS(SELECT 1 FROM turns WHERE id = ?)
+    `).run(call.id, kind, turn ?? null, JSON.stringify(call), payload ? JSON.stringify(payload) : null, turn ?? null, turn ?? null);
+  }
+
+  modelCalls(turn?: string, before?: number): ModelCallSummary[] {
+    return this.db.prepare(`
+      SELECT sequence, kind, turn, summary FROM model_call_details
+      WHERE sequence < ? ${turn ? "AND turn = ?" : ""} ORDER BY sequence DESC LIMIT 51
+    `).all(before ?? Number.MAX_SAFE_INTEGER, ...(turn ? [turn] : []))
+      .map(row => this.callSummary(row));
+  }
+
+  modelCall(id: string) {
+    const row = this.db.prepare("SELECT sequence, kind, turn, summary, payload FROM model_call_details WHERE id = ?").get(id);
+    if (!row) return undefined;
+    const payload = typeof row.payload === "string" ? JSON.parse(row.payload) as CallPayload : undefined;
+    return { call: this.callSummary(row), payload };
+  }
+
+  private callSummary(row: Record<string, unknown>): ModelCallSummary {
+    return {
+      ...JSON.parse(String(row.summary)) as ModelCall, sequence: Number(row.sequence), kind: row.kind as ModelCallKind,
+      turn: typeof row.turn === "string" ? row.turn : undefined,
+    };
   }
 
   usage() {

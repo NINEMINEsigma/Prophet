@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createParser, type EventSourceMessage } from "eventsource-parser";
 import { EnvHttpProxyAgent, fetch, Headers, type Response } from "undici";
+import { CallRecording, type CallLog } from "./call-record";
 import { asObject, requestUrl, type Credentials, type ModelDraft } from "./models";
 import { projectMessages, projectTools, ToolOutput, type Message, type Replay, type ToolCall, type ToolDefinition } from "./provider-tools";
 export type { Message } from "./provider-tools";
@@ -21,6 +22,8 @@ export interface Generation {
   readonly onBufferedResponse?: () => void;
   readonly onUsage?: (usage: Usage) => void;
   readonly tools?: readonly ToolDefinition[];
+  readonly callLog?: CallLog;
+  readonly callIndex?: number;
 }
 
 // These are the provider defaults in local-cursor-server. Keep transport timeouts
@@ -197,10 +200,69 @@ function parse(value: string): Record<string, unknown> {
   throw new Error("The model service returned invalid JSON.");
 }
 
+function isModelEvent(protocol: ModelDraft["protocol"], data: Record<string, unknown>, kind: string | undefined) {
+  switch (protocol) {
+    case "openai-chat": {
+      const delta = asObject(objects(data.choices)[0]?.delta);
+      return [delta.content, delta.refusal, delta.reasoning, delta.reasoning_content].some(value => typeof value === "string")
+        || objects(delta.tool_calls).length > 0;
+    }
+    case "openai-responses":
+      return Boolean(kind && /^response\.(?:output_text|refusal|reasoning(?:_summary)?_text|function_call_arguments)\.delta$/.test(kind))
+        || (kind === "response.output_item.added" && ["function_call", "reasoning"].includes(text(asObject(data.item).type)));
+    case "anthropic":
+      return kind === "content_block_start" || kind === "content_block_delta";
+  }
+}
+
+async function recordHttpFailure(body: NonNullable<Response["body"]>, recording: CallRecording, signal: AbortSignal) {
+  const reader = body.getReader();
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+  let bytes = 0;
+  try {
+    while (bytes < 64 * 1024) {
+      const chunk = await abortable(reader.read(), deadline);
+      if (chunk.done) break;
+      bytes += chunk.value.length;
+      recording.chunk(chunk.value);
+    }
+  } catch {
+    // Keep the HTTP failure even when the diagnostic body is unavailable.
+  } finally {
+    if (deadline.aborted || bytes >= 64 * 1024) recording.truncateResponse();
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 export async function generate(
   model: ModelDraft, secret: Credentials, messages: readonly Message[], system: string, options: Generation = {},
+): ReturnType<typeof generateResponse> {
+  const session = options.sessionId ?? randomUUID();
+  const recording = options.callLog && new CallRecording(model, secret, session, options.callIndex ?? 1,
+    messages.length, options.tools?.length ?? 0, options.callLog);
+  let failure: { error: unknown } | undefined;
+  try {
+    return await generateResponse(model, secret, messages, system, options, session, recording);
+  } catch (error) {
+    failure = { error };
+    throw error;
+  } finally {
+    try {
+      recording?.finish(failure ? options.signal?.aborted ? "cancelled" : "failed" : "complete", failure?.error);
+    } catch {
+      console.warn("Prophet could not save a model call.");
+    }
+  }
+}
+
+async function generateResponse(
+  model: ModelDraft, secret: Credentials, messages: readonly Message[], system: string, options: Generation,
+  session: string, recording?: CallRecording,
 ): Promise<{ text: string; usage: Usage; stopReason?: "length" | "incomplete"; calls?: ToolCall[]; replay?: Replay }> {
-  const { headers, body, expectChatUsage } = request(model, secret, messages, system, options.sessionId ?? randomUUID(), options.tools);
+  const { headers, body, expectChatUsage } = request(model, secret, messages, system, session, options.tools);
+  const url = requestUrl(model);
+  recording?.request(url, headers, body, secret.headersEnabled !== false ? secret.headers : undefined);
   const toolOutput = options.tools?.length ? new ToolOutput(model.protocol) : undefined;
   const deadline = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
@@ -219,6 +281,7 @@ export async function generate(
   let chatFinished = false;
   const append = (delta: string) => {
     if (!delta) return;
+    recording?.text(delta);
     result += delta;
     options.onText?.(delta);
   };
@@ -231,6 +294,7 @@ export async function generate(
     if (model.protocol === "anthropic" && counters.input !== undefined) {
       usage.input = counters.input + (counters.cached ?? 0) + (counters.cacheWrite ?? 0);
     }
+    recording?.usage(usage, asObject(value));
     options.onUsage?.(usage);
   };
   const rejectError = (data: Record<string, unknown>, kind?: string) => {
@@ -240,8 +304,12 @@ export async function generate(
   };
 
   const finishResponses = (response: Record<string, unknown>, incomplete: boolean) => {
+    if (recording && objects(response.output).some(item => item.type === "function_call" || item.type === "reasoning")) {
+      recording.validResponse();
+    }
     if (!result) append(responseText(response));
     record(response.usage);
+    recording?.finishReason(asObject(response.incomplete_details).reason ?? response.status ?? (incomplete ? "incomplete" : "completed"));
     if (incomplete) {
       stopReason = asObject(response.incomplete_details).reason === "max_output_tokens" ? "length" : "incomplete";
     }
@@ -257,10 +325,12 @@ export async function generate(
     const data = parse(event.data);
     const kind = text(data.type) || event.event;
     rejectError(data, kind);
+    if (recording && isModelEvent(model.protocol, data, kind)) recording.validResponse();
     toolOutput?.event(data, kind);
     switch (model.protocol) {
       case "openai-chat": {
         const choice = objects(data.choices)[0];
+        recording?.finishReason(choice?.finish_reason);
         append(text(asObject(choice?.delta).content) || text(asObject(choice?.delta).refusal));
         if (choice?.finish_reason === "length") stopReason = "length";
         if (choice?.finish_reason === "content_filter") stopReason = "incomplete";
@@ -297,6 +367,7 @@ export async function generate(
         }
         if (kind === "message_delta") {
           record(data.usage);
+          recording?.finishReason(asObject(data.delta).stop_reason);
           if (asObject(data.delta).stop_reason === "max_tokens") stopReason = "length";
         }
         if (kind === "message_stop") completed = true;
@@ -308,15 +379,17 @@ export async function generate(
     let response: Response;
     try {
       signal.throwIfAborted();
-      response = await abortable(fetch(requestUrl(model), {
+      response = await abortable(fetch(url, {
         headers, body, dispatcher: transport, method: "POST", redirect: "manual", signal,
       }), signal);
     } catch {
       signal.throwIfAborted();
       throw new Error("Could not connect to the model endpoint. Check the address, TLS and network connection.");
     }
+    recording?.response(response.status);
     if (!response.ok || !response.body) {
-      void response.body?.cancel().catch(() => undefined);
+      if (recording?.detailed && response.body) await recordHttpFailure(response.body, recording, signal);
+      else void response.body?.cancel().catch(() => undefined);
       throw new Error(response.status >= 300 && response.status < 400
         ? "The endpoint redirected the request. Configure its final URL."
         : `The model endpoint returned HTTP ${response.status}.`);
@@ -340,6 +413,7 @@ export async function generate(
         signal.throwIfAborted();
         if (chunk.done) break;
         idle?.refresh();
+        recording?.chunk(chunk.value);
         let decoded = decoder.decode(chunk.value, { stream: true });
         if (isJson === undefined) {
           prefix += decoded;
@@ -348,6 +422,7 @@ export async function generate(
           // Gateways may label SSE as JSON. Both formats can be identified from
           // their first non-whitespace character without buffering an SSE event.
           isJson = first === "{" || first === "[";
+          recording?.setFormat(isJson ? "JSON" : "SSE");
           decoded = prefix;
           prefix = "";
         }
@@ -361,16 +436,21 @@ export async function generate(
         options.onBufferedResponse?.();
         switch (model.protocol) {
           case "openai-chat": {
-            const message = asObject(objects(data.choices)[0]?.message);
+            const choice = objects(data.choices)[0];
+            const message = asObject(choice?.message);
+            recording?.finishReason(choice?.finish_reason);
+            if (objects(message.tool_calls).length) recording?.validResponse();
             append(text(message.content) || text(message.refusal));
-            if (objects(data.choices)[0]?.finish_reason === "length") stopReason = "length";
-            if (objects(data.choices)[0]?.finish_reason === "content_filter") stopReason = "incomplete";
+            if (choice?.finish_reason === "length") stopReason = "length";
+            if (choice?.finish_reason === "content_filter") stopReason = "incomplete";
             break;
           }
           case "openai-responses":
             finishResponses(data, data.status === "incomplete");
             break;
           case "anthropic":
+            recording?.finishReason(data.stop_reason);
+            if (objects(data.content).length) recording?.validResponse();
             append(objects(data.content).filter(item => item.type === "text").map(item => text(item.text)).join(""));
             if (data.stop_reason === "max_tokens") stopReason = "length";
             break;
@@ -394,7 +474,10 @@ export async function generate(
       ...(tools?.replay && { replay: tools.replay }) };
   } catch (error) {
     if (options.signal?.aborted) throw new DOMException("Request cancelled.", "AbortError");
-    if (deadline.signal.aborted) throw deadline.signal.reason;
+    if (deadline.signal.aborted) {
+      recording?.timeout();
+      throw deadline.signal.reason;
+    }
     throw error;
   } finally {
     clearTimeout(total);

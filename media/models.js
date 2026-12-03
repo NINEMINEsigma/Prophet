@@ -1,6 +1,5 @@
 (() => {
   "use strict";
-  const vscode = acquireVsCodeApi();
   const get = id => document.getElementById(id);
   const form = get("model-form");
   const dialog = get("discard-dialog");
@@ -16,7 +15,7 @@
   const formFields = ["label", "endpoint", "model", "notes", "apiKey", "headers", "maxOutput", "contextWindow",
     "reasoningEffort", "thinkingBudget", "includeUsage", "parameters"];
   const tools = ["import", "importCursor", "export"];
-  const send = (type, data) => vscode.postMessage({ type, ...data });
+  const send = postProphetMessage;
   const readForm = () => ({
     ...Object.fromEntries(formFields.map(id => [id, get(id).value])),
     protocol: provider.value === "anthropic" ? "anthropic" : protocol.value,
@@ -293,5 +292,4 @@
   get("reset").addEventListener("click", () => switchForm(() => state.profiles.find(profile => profile.id === current?.id) ?? defaultProfile()));
   get("search").addEventListener("input", renderList);
   for (const action of ["chat", "inline", "remove", ...tools]) get(action).addEventListener("click", () => run(action));
-  send("ready");
 })();

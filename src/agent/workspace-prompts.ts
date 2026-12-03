@@ -1,0 +1,182 @@
+import { randomUUID } from "node:crypto";
+import * as vscode from "vscode";
+import { asObject } from "../models";
+import type { ToolDefinition } from "../provider-tools";
+import { agentPrompt } from "./prompt";
+import { inFolder, workspaceToolDefinitions } from "./tools";
+
+type AgentPrompts = {
+  system: string;
+  tools: readonly ToolDefinition[];
+};
+
+const defaultPrompts: AgentPrompts = { system: agentPrompt(true), tools: workspaceToolDefinitions };
+const fs = vscode.workspace.fs;
+
+export const workspacePromptInstructions = [
+  "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
+  "When the user asks to change a workspace prompt, read the corresponding Markdown file and edit it with workspace tools. In a tool prompt, keep the parameter headings tied to the tool's existing argument names.",
+  "After editing, ask the user to save any unsaved changes and run Prophet: Refresh Workspace Prompts from the VS Code Command Palette with an editor from that workspace folder active. The refreshed prompts take effect on subsequent requests.",
+].join("\n\n");
+
+function isFileError(error: unknown, code: string) {
+  return error instanceof vscode.FileSystemError && error.code === code;
+}
+
+async function statIfExists(uri: vscode.Uri) {
+  try {
+    return await fs.stat(uri);
+  } catch (error) {
+    if (!isFileError(error, "FileNotFound")) throw error;
+  }
+}
+
+function toolMarkdown(tool: ToolDefinition) {
+  const parameters = Object.entries(asObject(tool.parameters.properties)).flatMap(([name, property]) => {
+    const { description } = asObject(property);
+    return typeof description === "string" ? [`## Parameter \`${name}\`\n\n${description}`] : [];
+  });
+  return [tool.description, ...parameters].join("\n\n");
+}
+
+const promptTemplates = [
+  { directory: "system", files: [{ filename: "agent.md", content: defaultPrompts.system }] },
+  { directory: "tools", files: workspaceToolDefinitions.map(tool => ({
+    filename: `${tool.name}.md`, content: toolMarkdown(tool),
+  })) },
+];
+
+function toolWithPrompt(tool: ToolDefinition, source: string) {
+  const [description, ...sections] = source.split(/^## Parameter `([a-z_][a-z0-9_]*)`[ \t]*$/m);
+  const properties = { ...asObject(tool.parameters.properties) };
+  for (let index = 0; index < sections.length; index += 2) {
+    const name = sections[index];
+    if (!Object.hasOwn(properties, name)) throw new Error(`tools/${tool.name}.md refers to unknown parameter "${name}".`);
+    const text = sections[index + 1].trim();
+    if (text) properties[name] = { ...asObject(properties[name]), description: text };
+  }
+  return { ...tool, description: description.trim() || tool.description, parameters: { ...tool.parameters, properties } };
+}
+
+async function restoreFile(parent: vscode.Uri, filename: string, content: string) {
+  const file = vscode.Uri.joinPath(parent, filename);
+  if (await statIfExists(file)) return;
+  const temporary = vscode.Uri.joinPath(parent, `.prophet-restore-${randomUUID()}.tmp`);
+  try {
+    await fs.writeFile(temporary, Buffer.from(content + "\n"));
+    await fs.rename(temporary, file, { overwrite: false });
+  } catch (error) {
+    await fs.delete(temporary, { useTrash: false }).then(undefined, () => {});
+    if (!isFileError(error, "FileExists") || !await statIfExists(file)) throw error;
+  }
+}
+
+async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: vscode.Uri) {
+  const root = vscode.Uri.joinPath(folder.uri, ".prophet");
+  if (deleted && !deleted.path.startsWith(root.path + "/")) return;
+  const rootInfo = await statIfExists(root);
+  if (deleted && !rootInfo) return;
+  if (fs.isWritableFileSystem(folder.uri.scheme) === false) {
+    if (!rootInfo) throw new Error("Cannot create .prophet in a read-only workspace.");
+    return;
+  }
+  if (!rootInfo) await fs.createDirectory(root);
+  else if (rootInfo.type !== vscode.FileType.Directory) return;
+  await inFolder(folder, root);
+  for (const { directory, files } of promptTemplates) {
+    const parent = vscode.Uri.joinPath(root, directory);
+    const candidates = !deleted || deleted.path === parent.path
+      ? files : files.filter(({ filename }) => vscode.Uri.joinPath(parent, filename).path === deleted.path);
+    if (!candidates.length) continue;
+    const info = await statIfExists(parent);
+    if (info && info.type !== vscode.FileType.Directory) continue;
+    if (!info) await fs.createDirectory(parent);
+    await inFolder(folder, parent);
+    for (const { filename, content } of candidates) await restoreFile(parent, filename, content);
+  }
+}
+
+async function readPrompt(folder: vscode.WorkspaceFolder, root: vscode.Uri, directory: string, filename: string) {
+  const uri = vscode.Uri.joinPath(root, directory, filename);
+  try {
+    const info = await fs.stat(uri);
+    if (!(info.type & vscode.FileType.File)) throw new Error("Expected a UTF-8 file.");
+    await inFolder(folder, uri);
+    return new TextDecoder("utf8", { fatal: true }).decode(await fs.readFile(uri)).trim();
+  } catch (error) {
+    if (isFileError(error, "FileNotFound")) return "";
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`.prophet/${directory}/${filename}: ${message}`);
+  }
+}
+
+async function load(folder: vscode.WorkspaceFolder): Promise<AgentPrompts> {
+  const root = vscode.Uri.joinPath(folder.uri, ".prophet");
+  const info = await statIfExists(root);
+  if (!info) return defaultPrompts;
+  if (!(info.type & vscode.FileType.Directory)) throw new Error("Expected .prophet to be a directory.");
+  const [system, tools] = await Promise.all([
+    readPrompt(folder, root, "system", "agent.md"),
+    Promise.all(workspaceToolDefinitions.map(async tool => {
+      const source = await readPrompt(folder, root, "tools", `${tool.name}.md`);
+      return source ? toolWithPrompt(tool, source) : tool;
+    })),
+  ]);
+  return { system: system || defaultPrompts.system, tools };
+}
+
+export class WorkspacePrompts implements vscode.Disposable {
+  private readonly snapshots = new Map<string, Promise<AgentPrompts>>();
+  private readonly promptDeletes = vscode.workspace.createFileSystemWatcher(
+    "**/.prophet/{system,tools,system/agent.md,tools/*.md}", true, true,
+  );
+
+  constructor() {
+    this.promptDeletes.onDidDelete(uri => {
+      if (!vscode.workspace.isTrusted) return;
+      const folder = vscode.workspace.getWorkspaceFolder(uri);
+      if (folder) void this.restore(folder, uri);
+    });
+  }
+
+  dispose() {
+    this.promptDeletes.dispose();
+  }
+
+  private async restore(folder: vscode.WorkspaceFolder, deleted?: vscode.Uri) {
+    try {
+      await restoreMissingPrompts(folder, deleted);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      void vscode.window.showWarningMessage(`Prophet could not restore missing prompts for "${folder.name}". ${message}`);
+    }
+  }
+
+  get(folder: vscode.WorkspaceFolder) {
+    const key = folder.uri.toString();
+    let snapshot = this.snapshots.get(key);
+    if (!snapshot) {
+      snapshot = this.restore(folder).then(() => load(folder)).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        void vscode.window.showWarningMessage(`Prophet could not load prompts for "${folder.name}". Using built-in prompts. ${message}`);
+        return defaultPrompts;
+      });
+      this.snapshots.set(key, snapshot);
+    }
+    return snapshot;
+  }
+
+  async refresh(folder: vscode.WorkspaceFolder) {
+    const previous = this.get(folder);
+    const refreshed = previous.then(async () => {
+      await restoreMissingPrompts(folder);
+      return load(folder);
+    });
+    this.snapshots.set(folder.uri.toString(), refreshed.catch(() => previous));
+    await refreshed;
+  }
+
+  forget(folder: vscode.WorkspaceFolder) {
+    this.snapshots.delete(folder.uri.toString());
+  }
+}

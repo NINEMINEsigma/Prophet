@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{cspSource}}; script-src {{cspSource}}; form-action 'none';">
+  <link rel="stylesheet" href="{{models-style}}">
+  <link rel="stylesheet" href="{{settings-style}}">
+  <script defer src="{{usage-script}}"></script>
+  <script defer src="{{settings-script}}"></script>
+  <script defer src="{{models-script}}"></script>
+  <title>Prophet 设置</title>
+</head>
+<body>
+  <div class="settings-shell">
+    <aside class="settings-nav">
+      <div class="settings-brand">Prophet <span>设置</span></div>
+      <nav aria-label="Prophet 设置">
+        <button type="button" data-page="general" aria-current="page">常规</button>
+        <button type="button" data-page="agent">Agent</button>
+        <button type="button" data-page="models">模型</button>
+        <button type="button" data-page="calls">调用记录</button>
+        <button type="button" data-page="usage">用量</button>
+      </nav>
+    </aside>
+    <main class="settings-content">
+      <p id="settings-status" class="settings-status" role="status" hidden></p>
+      <section id="page-general" class="settings-page" aria-labelledby="general-title">
+        <header class="settings-heading"><h1 id="general-title">常规</h1></header>
+        <div class="settings-group">
+          <h2>编辑器</h2>
+          <div class="settings-card">
+            <label class="setting-row">
+              <span><strong>TAB 补全</strong><small>使用选定的补全模型生成行内建议。</small></span>
+              <input class="setting-toggle" type="checkbox" role="switch" data-setting="inline.enabled">
+            </label>
+          </div>
+        </div>
+        <div class="settings-group">
+          <h2>连接</h2>
+          <div class="settings-card">
+            <form class="setting-row">
+              <label for="request-timeout"><strong>请求超时</strong><small>包含响应流的总等待时间。设为 0 可关闭计时。</small></label>
+              <div class="setting-actions">
+                <input id="request-timeout" type="number" min="0" max="2147483" step="1" required data-setting="provider.requestTimeoutSeconds">
+                <span class="setting-unit">秒</span><button type="submit">保存</button>
+              </div>
+            </form>
+            <form class="setting-row">
+              <label for="stream-timeout"><strong>流空闲超时</strong><small>模型持续未返回数据时的等待时间。设为 0 可关闭计时。</small></label>
+              <div class="setting-actions">
+                <input id="stream-timeout" type="number" min="0" max="2147483" step="1" required data-setting="provider.streamIdleTimeoutSeconds">
+                <span class="setting-unit">秒</span><button type="submit">保存</button>
+              </div>
+            </form>
+          </div>
+        </div>
+        <div class="settings-group">
+          <h2>本地数据</h2>
+          <div class="settings-card">
+            <div class="setting-row">
+              <div><strong>当前数据库</strong><small id="data-file"></small></div>
+              <div class="setting-actions">
+                <button type="button" data-command="revealData">打开目录</button>
+                <button type="button" data-command="backup">备份</button>
+              </div>
+            </div>
+            <form class="setting-row setting-block">
+              <label for="data-directory"><strong>数据目录</strong><small>留空使用默认位置。更改后需重载 VS Code 窗口。</small></label>
+              <div class="setting-actions">
+                <input id="data-directory" type="text" spellcheck="false" data-setting="dataDirectory">
+                <button type="submit">保存</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+      <section id="page-agent" class="settings-page" aria-labelledby="agent-title" hidden>
+        <header class="settings-heading"><h1 id="agent-title">Agent</h1></header>
+        <div class="settings-group">
+          <h2>提示词</h2>
+          <div class="settings-card">
+            <label class="setting-row">
+              <span><strong>使用工作区规则</strong><small>在受信任的工作区将 <code>.prophet/rules.md</code> 附加到聊天请求。</small></span>
+              <input class="setting-toggle" type="checkbox" role="switch" data-setting="useWorkspaceRules">
+            </label>
+            <div class="setting-row">
+              <div><strong>工作区提示词</strong><small>从当前工作区的 <code>.prophet/</code> 重新加载 Agent 和工具提示词。</small></div>
+              <div class="setting-actions">
+                <select id="prompt-folder" aria-label="工作区根目录" hidden></select>
+                <button type="button" data-command="refreshPrompts" id="refresh-prompts" disabled>刷新提示词</button>
+              </div>
+            </div>
+            <form class="setting-row setting-block">
+              <label for="system-prompt"><strong>全局系统提示词</strong><small>为每个工作区追加通用指令。</small></label>
+              <textarea id="system-prompt" rows="5" spellcheck="false" data-setting="systemPrompt"></textarea>
+              <button type="submit">保存</button>
+            </form>
+          </div>
+        </div>
+      </section>
+      <section id="page-calls" class="settings-page" aria-labelledby="calls-title" hidden>
+        <header class="settings-heading">
+          <h1 id="calls-title">调用记录</h1>
+          <button type="button" id="calls-refresh">刷新列表</button>
+        </header>
+        <div class="settings-card">
+          <label class="setting-row">
+            <span><strong>详细记录</strong><small>在本地保存新调用的请求体与响应内容，其中可能包含工作区文本。</small></span>
+            <input class="setting-toggle" type="checkbox" role="switch" data-setting="provider.detailedLogging">
+          </label>
+        </div>
+        <div class="call-filter" id="call-filter" hidden><span>当前回复的调用</span><button type="button" id="calls-all">查看全部</button></div>
+        <p class="settings-empty" id="calls-empty" hidden>还没有调用记录。</p>
+        <div class="settings-table" id="calls-table" hidden>
+          <table aria-label="模型调用记录">
+            <thead><tr><th>模型</th><th>功能</th><th>状态</th><th>时间</th><th>耗时</th><th>输出 Token</th></tr></thead>
+            <tbody id="calls-rows"></tbody>
+          </table>
+        </div>
+        <div class="call-pagination" id="calls-pagination" hidden>
+          <button type="button" id="calls-previous">上一页</button><button type="button" id="calls-next">下一页</button>
+        </div>
+        <section class="call-detail settings-card" id="call-detail" aria-labelledby="call-detail-title" hidden>
+          <header>
+            <div><h2 id="call-detail-title" tabindex="-1">调用详情</h2><span id="call-detail-caption"></span></div>
+            <button type="button" id="calls-back">返回列表</button>
+          </header>
+          <div class="call-tabs" role="tablist" aria-label="调用详情">
+            <button type="button" role="tab" id="detail-summary" aria-controls="call-detail-data" aria-selected="true" data-detail="summary">调用信息</button>
+            <button type="button" role="tab" id="detail-request" aria-controls="call-detail-data" aria-selected="false" tabindex="-1" data-detail="request">请求</button>
+            <button type="button" role="tab" id="detail-response" aria-controls="call-detail-data" aria-selected="false" tabindex="-1" data-detail="response">响应流</button>
+          </div>
+          <div role="tabpanel" tabindex="0" id="call-detail-data" aria-labelledby="detail-summary"></div>
+        </section>
+      </section>
+      <section id="page-usage" class="settings-page" aria-labelledby="usage-title" hidden>
+        <header class="settings-heading"><h1 id="usage-title">用量</h1><button type="button" id="usage-refresh">刷新数据</button></header>
+        <p class="settings-empty" id="usage-empty" hidden>还没有用量记录。</p>
+        <div class="usage-report" id="usage-report" hidden>
+          <div class="usage-filter" id="usage-filter">
+            <span id="usage-model-caption">模型</span>
+            <div class="usage-picker">
+              <button type="button" id="usage-model" aria-labelledby="usage-model-caption usage-model-label"
+                aria-haspopup="listbox" aria-controls="usage-model-options" aria-expanded="false">
+                <span id="usage-model-label">全部模型</span>
+              </button>
+              <div id="usage-model-options" role="listbox" aria-labelledby="usage-model-caption" hidden></div>
+            </div>
+          </div>
+          <dl class="usage-totals" aria-label="用量总览">
+            <div><dt>已记录请求</dt><dd id="usage-requests">—</dd></div>
+            <div><dt>完成率</dt><dd id="usage-completion">—</dd><span id="usage-completed"></span></div>
+            <div><dt>已报告 Token</dt><dd id="usage-tokens">—</dd><span>输入与输出之和</span></div>
+          </dl>
+          <div class="usage-charts">
+            <figure class="usage-chart">
+              <figcaption>
+                <h2>各功能的请求量</h2>
+                <p id="usage-request-unit"></p>
+              </figcaption>
+              <div id="usage-request-chart"></div>
+              <p class="usage-source">来源 · Prophet 本地用量</p>
+            </figure>
+            <figure class="usage-chart">
+              <figcaption>
+                <h2>各功能的 Token 用量</h2>
+                <p class="usage-legend">
+                  <span class="usage-key usage-key-input">输入</span>
+                  <span class="usage-key usage-key-output">输出</span>
+                  <span id="usage-token-unit"></span>
+                </p>
+              </figcaption>
+              <div id="usage-token-chart"></div>
+              <p class="usage-source">来源 · 模型返回的用量</p>
+            </figure>
+          </div>
+          <section class="usage-details" aria-labelledby="usage-details-title">
+            <h2 id="usage-details-title">模型明细</h2>
+            <div id="usage-model-details"></div>
+            <template id="usage-detail-table">
+              <div class="settings-table">
+                <table>
+                  <thead><tr><th scope="col">功能</th><th scope="col">请求</th><th scope="col">完成</th><th scope="col">输入</th><th scope="col">输出</th><th scope="col">缓存读取</th><th scope="col">缓存写入</th><th scope="col">平均耗时</th></tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </template>
+          </section>
+        </div>
+      </section>
+      <section id="page-models" class="settings-page" aria-labelledby="models-title" hidden>
+  <div class="workspace" id="workspace" hidden>
+    <header class="page-header">
+      <div>
+        <h1 id="models-title">模型管理</h1>
+      </div>
+      <button id="add" class="primary" type="button"><span aria-hidden="true">+</span> 添加模型</button>
+    </header>
+
+    <div class="layout">
+      <aside class="profiles" aria-labelledby="profiles-title">
+        <div class="profiles-header">
+          <h2 id="profiles-title">已保存的模型</h2>
+          <input id="search" type="search" aria-label="搜索模型" placeholder="搜索模型…" hidden>
+        </div>
+        <ul id="profiles"></ul>
+        <p id="list-message" class="list-message"></p>
+        <details class="profile-tools" id="tools">
+          <summary>导入与导出</summary>
+          <button id="importCursor" type="button">从 local-cursor-server 导入模型和 API Key</button>
+          <button id="import" type="button">导入 Prophet 配置</button>
+          <button id="export" type="button">导出 Prophet 配置</button>
+        </details>
+      </aside>
+
+      <article class="editor" aria-labelledby="editor-title">
+        <header class="editor-header">
+          <h2 id="editor-title">添加模型</h2>
+          <div id="use" hidden>
+            <div class="actions">
+              <button id="chat" type="button">用于聊天</button>
+              <button id="inline" type="button">用于 TAB 补全</button>
+            </div>
+            <p id="inline-note" hidden>VS Code 设置中的行内补全已关闭。</p>
+          </div>
+        </header>
+
+        <form id="model-form" autocomplete="off">
+          <fieldset id="form-fields">
+            <!-- Model field order and secret-input interaction adapted from local-cursor-server CursorModelEditor (MIT). -->
+            <section class="form-section">
+              <div class="field-grid">
+                <label>模型类型
+                  <select id="provider">
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
+                  </select>
+                </label>
+                <label id="protocol-field">请求协议
+                  <select id="protocol" required></select>
+                </label>
+                <div class="url-field">
+                  <label><span id="endpoint-label">服务器地址</span>
+                    <input id="endpoint" type="url" required aria-describedby="endpoint-hint" spellcheck="false">
+                    <span class="hint" id="endpoint-hint"></span>
+                  </label>
+                  <label><input id="useFullUrl" type="checkbox"> 使用完整请求地址</label>
+                </div>
+                <div>
+                  <label for="apiKey">API Key</label>
+                  <div class="secret-field">
+                    <input id="apiKey" type="password" spellcheck="false" autocomplete="new-password" placeholder="sk-xxxxxx">
+                    <button id="showApiKey" type="button" aria-controls="apiKey" aria-pressed="false" aria-label="显示 API Key">显示</button>
+                  </div>
+                </div>
+                <div>
+                  <label for="model">模型名称</label>
+                  <div class="model-picker">
+                    <input id="model" required list="discover-results" placeholder="输入服务商的模型标识" spellcheck="false">
+                    <datalist id="discover-results"></datalist>
+                    <button id="discover" type="button">获取模型</button>
+                  </div>
+                </div>
+                <label>显示名称
+                  <input id="label" required placeholder="例如：主力模型">
+                </label>
+                <label class="full-width">备注
+                  <input id="notes" placeholder="请输入模型备注">
+                </label>
+                <label>上下文窗口 Token
+                  <input id="contextWindow" type="number" min="1" step="1" placeholder="留空使用完整历史">
+                </label>
+                <label>最大输出 Token
+                  <input id="maxOutput" type="number" min="1" step="1" placeholder="留空使用默认值">
+                </label>
+                <label><span id="effort-label">推理强度</span>
+                  <select id="reasoningEffort">
+                    <option value="">不设置</option>
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="xhigh">Extra High</option>
+                    <option value="max">Max</option>
+                  </select>
+                </label>
+                <label id="thinking-budget-field" hidden>思考预算 Token
+                  <input id="thinkingBudget" type="number" min="1" step="1" placeholder="留空使用 adaptive thinking">
+                </label>
+                <div class="full-width json-option">
+                  <label for="headersEnabled">自定义 Headers
+                    <input id="headersEnabled" type="checkbox" aria-controls="headers">
+                  </label>
+                  <textarea id="headers" aria-label="自定义 Headers JSON" rows="3" placeholder='{"X-Team":"my-team"}' spellcheck="false" autocomplete="off" hidden></textarea>
+                </div>
+                <div class="full-width json-option">
+                  <label for="parametersEnabled"><span id="parameters-label">OpenAI 额外参数</span>
+                    <input id="parametersEnabled" type="checkbox" aria-controls="parameters">
+                  </label>
+                  <textarea id="parameters" aria-label="请求额外参数 JSON" rows="3" placeholder='{"temperature": 0.3}' spellcheck="false" hidden></textarea>
+                </div>
+                <input id="includeUsage" type="hidden">
+              </div>
+            </section>
+          </fieldset>
+
+          <footer class="editor-footer">
+            <p id="status" role="status" tabindex="-1"></p>
+            <details id="test-details" hidden>
+              <summary><span id="test-speed"></span><span id="test-detail-label">查看详情</span></summary>
+              <div class="test-detail-body">
+                <p id="test-metrics"></p>
+                <pre id="test-output" aria-label="模型返回内容"></pre>
+              </div>
+            </details>
+            <div class="footer-actions">
+              <button id="remove" class="danger" type="button" hidden>删除模型</button>
+              <div class="actions">
+                <button id="reset" type="button" hidden>取消</button>
+                <button id="test" type="button">测试连接</button>
+                <button id="cancelTest" type="button" hidden>取消请求</button>
+                <button id="save" class="primary" type="submit">保存模型</button>
+              </div>
+            </div>
+          </footer>
+        </form>
+      </article>
+    </div>
+  </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="discard-dialog" aria-labelledby="discard-title">
+    <h2 id="discard-title">放弃未保存的修改？</h2>
+    <form method="dialog" class="actions">
+      <button value="keep" autofocus>继续编辑</button>
+      <button class="primary" value="discard">放弃修改</button>
+    </form>
+  </dialog>
+</body>
+</html>

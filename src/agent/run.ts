@@ -68,6 +68,7 @@ export async function runAgent(
       ...options,
       timeoutMs: options.timeoutMs ? options.timeoutMs - elapsed : options.timeoutMs,
       tools: tools?.definitions,
+      callIndex: round + 1,
       onText: delta => {
         const visible = !hasText && text ? `\n\n${delta}` : delta;
         hasText = true;

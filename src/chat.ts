@@ -2,13 +2,15 @@ import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { activeFolder, agentPrompt, editorContext } from "./agent/prompt";
 import { runAgent, type AgentTrace } from "./agent/run";
-import { inFolder, uriFor, workspaceToolDefinitions, WorkspaceTools } from "./agent/tools";
+import { inFolder, uriFor, WorkspaceTools } from "./agent/tools";
+import { workspacePromptInstructions, type WorkspacePrompts } from "./agent/workspace-prompts";
 import { previewContext, requireContext, type ContextUsage } from "./context";
 import { asObject } from "./models";
 import { providerTimeouts, type ModelManager } from "./model-manager";
 import type { Usage } from "./provider";
 import { activeReviewUri } from "./review-editor";
 import type { ChangeReview } from "./review";
+import type { SettingsPanel } from "./settings-panel";
 import { promptText, type Attachment, type Store, type Turn, type TurnTarget } from "./store";
 
 const pageSize = 20;
@@ -33,7 +35,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private disposed = false;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly store: Store, private readonly models: ModelManager,
-    private readonly review: ChangeReview) {
+    private readonly review: ChangeReview, private readonly prompts: WorkspacePrompts, private readonly settings: SettingsPanel) {
     const root = vscode.workspace.workspaceFile ?? vscode.workspace.workspaceFolders?.[0]?.uri;
     this.workspace = root?.toString() ?? "no-workspace";
     const previous = context.workspaceState.get<string>("prophet.conversation");
@@ -141,7 +143,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
                 </button>
                 <div id="model-options" role="listbox" aria-label="Chat model" hidden></div>
               </div>
-              <button type="button" id="configure" class="icon" title="Manage models" aria-label="Manage models">
+              <button type="button" id="configure" class="icon" title="Prophet Settings" aria-label="Prophet Settings">
                 ${icon('<path d="M2.5 4h3m4 0h4M2.5 8h7m4 0h0M2.5 12h1m4 0h6"/><circle cx="7.5" cy="4" r="2"/><circle cx="11.5" cy="8" r="2"/><circle cx="5.5" cy="12" r="2"/>')}
               </button>
               <button type="button" id="context-toggle" class="icon" title="Context usage" aria-label="Context usage"
@@ -235,7 +237,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         }
         return;
       }
-      case "configure": await vscode.commands.executeCommand("prophet.configure"); return;
+      case "configure": this.settings.show(); return;
       case "setup": await vscode.commands.executeCommand("prophet.addModel"); return;
       case "stop": this.active?.abort(); return;
       case "review-file": if (typeof message.id === "string") await this.review.openPending(message.id); return;
@@ -252,6 +254,12 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         return;
       }
       case "open-file-link": if (typeof message.href === "string") await this.openFileLink(message.href); return;
+      case "model-calls": {
+        if (typeof message.id === "string" && this.store.answer(this.conversation, message.id) !== undefined) {
+          this.settings.show("calls", { turn: message.id });
+        }
+        return;
+      }
       case "copy": {
         if (typeof message.id !== "string") return;
         const answer = this.store.answer(this.conversation, message.id);
@@ -426,14 +434,15 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     }
   }
 
-  private async requestPrompts(question: string, attachment: Attachment | undefined, folder: vscode.WorkspaceFolder | undefined,
-    useTools: boolean) {
-    const customPrompt = await this.systemPrompt(folder);
-    const system = [agentPrompt(useTools), customPrompt].filter(Boolean).join("\n\n");
-    const review = useTools && folder ? this.review.activeSelection() : undefined;
-    const metadata = useTools && folder ? editorContext(folder, review ? review.range.active.line + 1 : undefined) : undefined;
+  private async requestPrompts(question: string, attachment: Attachment | undefined, folder?: vscode.WorkspaceFolder) {
+    const workspace = folder && vscode.workspace.isTrusted ? folder : undefined;
+    const [prompts, customPrompt] = await Promise.all([workspace && this.prompts.get(workspace), this.systemPrompt(workspace)]);
+    const system = [prompts?.system ?? agentPrompt(false), prompts && workspacePromptInstructions, customPrompt]
+      .filter(Boolean).join("\n\n");
+    const review = workspace ? this.review.activeSelection() : undefined;
+    const metadata = workspace ? editorContext(workspace, review ? review.range.active.line + 1 : undefined) : undefined;
     const input = promptText(question, attachment) + (metadata ? `\n\nIDE context metadata:\n${metadata}` : "");
-    return { system, input };
+    return { system, input, definitions: prompts?.tools };
   }
 
   private async updateContext(request: number, question: string) {
@@ -443,13 +452,11 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const view = this.view;
     const folder = activeFolder();
     const { attachment, conversation, edit } = this;
-    const useTools = Boolean(folder && vscode.workspace.isTrusted);
     try {
-      const { system, input } = await this.requestPrompts(question, attachment, folder, useTools);
+      const { system, input, definitions } = await this.requestPrompts(question, attachment, folder);
       if (this.contextVersion !== version || this.view !== view || this.disposed) return;
-      const history = this.store.history(conversation, useTools, edit?.target.id);
-      const tools = useTools ? workspaceToolDefinitions : undefined;
-      const usage = previewContext(history, { role: "user", content: input }, system, model.contextWindow, tools);
+      const history = this.store.history(conversation, Boolean(definitions), edit?.target.id);
+      const usage = previewContext(history, { role: "user", content: input }, system, model.contextWindow, definitions);
       this.post({ type: "context", request, usage });
     } catch {
       if (this.contextVersion === version && this.view === view) this.post({ type: "context", request });
@@ -498,12 +505,11 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           modal: true, detail: "The reply and all later messages will be replaced by the new conversation from this point.",
         }, action) !== action) return;
       }
-      const tools = folder && vscode.workspace.isTrusted
-        ? new WorkspaceTools(folder, abort.signal, this.review) : undefined;
-      const [{ system, input }, secret] = await Promise.all([
-        this.requestPrompts(question, attachment, folder, Boolean(tools)), this.models.secret(model),
+      const [{ system, input, definitions }, secret] = await Promise.all([
+        this.requestPrompts(question, attachment, folder), this.models.secret(model),
       ]);
       abort.signal.throwIfAborted();
+      const tools = folder && definitions ? new WorkspaceTools(folder, abort.signal, this.review, definitions) : undefined;
       const agent: AgentTrace = { input, messages: [], activity: [] };
       if (tools) trace = agent;
       requireContext([{ role: "user", content: input }], system, model.contextWindow, tools?.definitions);
@@ -517,7 +523,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       void this.context.workspaceState.update("prophet.conversation", conversation).then(undefined, error => this.notice(error));
       const result = await runAgent(model, secret, startedTurn.history, system, agent, tools, {
         ...providerTimeouts(), sessionId: conversation,
-        signal: abort.signal,
+        signal: abort.signal, callLog: this.models.callLog("chat", turn),
         onContext: usage => {
           this.activeContext = usage;
           this.post({ type: "context", turn, usage });

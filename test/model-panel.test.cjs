@@ -3,12 +3,12 @@ const Module = require("node:module");
 const { test } = require("node:test");
 
 const originalLoad = Module._load;
-let ModelPanel;
+let SettingsPanel;
 try {
   Module._load = function (name, ...args) {
     return name === "vscode" ? {} : originalLoad.call(this, name, ...args);
   };
-  ({ ModelPanel } = require("../dist/model-panel"));
+  ({ SettingsPanel } = require("../dist/settings-panel"));
 } finally {
   Module._load = originalLoad;
 }
@@ -25,7 +25,7 @@ test("cancelling releases the model panel even if the old test has not settled",
       return form === "old" ? old.promise : next.promise;
     },
   };
-  const manager = new ModelPanel(undefined, models);
+  const manager = new SettingsPanel(undefined, models);
   manager.panel = panel;
   const receive = value => manager.receive(panel, value);
 

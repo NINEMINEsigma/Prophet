@@ -97,10 +97,8 @@ async function fileText(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
 }
 
 export class WorkspaceTools {
-  readonly definitions = workspaceToolDefinitions;
-
   constructor(private readonly active: vscode.WorkspaceFolder, private readonly signal: AbortSignal,
-    private readonly review: ChangeReview) {}
+    private readonly review: ChangeReview, readonly definitions: readonly ToolDefinition[]) {}
 
   private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
     const source = new vscode.CancellationTokenSource();

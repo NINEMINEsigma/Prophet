@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
+import type { CallLog, ModelCallKind } from "./call-record";
 import { requireContext } from "./context";
 import { readCursorModels, type ImportedModel } from "./import-cursor";
 import { decodeProfiles, encodeProfiles, planModelImport, type ModelChange } from "./model-import";
@@ -11,6 +12,7 @@ import { discoverModels, generate, providerDefaults, type Generation, type Messa
 import type { Store } from "./store";
 
 type Purpose = "chat" | "inline";
+const detailedLoggingPreference = "provider.detailedLogging";
 
 export interface ModelTestResult {
   firstTextMs: number | undefined;
@@ -72,6 +74,26 @@ export class ModelManager implements vscode.Disposable {
     return credentials(JSON.parse(raw));
   }
 
+  detailedLogging() {
+    const saved = this.store.preference(detailedLoggingPreference);
+    return saved === undefined
+      ? vscode.workspace.getConfiguration("prophet.provider").get<boolean>("detailedLogging", false)
+      : saved === "true";
+  }
+
+  setDetailedLogging(enabled: boolean) {
+    this.store.setPreference(detailedLoggingPreference, String(enabled));
+  }
+
+  callLog(kind: ModelCallKind, turn?: string): CallLog {
+    return {
+      detailed: this.detailedLogging(),
+      save: (call, payload) => {
+        if (!this.shutdown.signal.aborted) this.store.recordModelCall(kind, call, payload, turn);
+      },
+    };
+  }
+
   async run(
     kind: "inline" | "commit", model: Model,
     messages: readonly Message[], system: string, options: Generation = {},
@@ -91,6 +113,7 @@ export class ModelManager implements vscode.Disposable {
       requireContext(messages, system, model.contextWindow);
       const result = await generate(model, await authenticate(), messages, system, {
         ...providerTimeouts(), ...options, signal,
+        callLog: this.callLog(kind),
         onUsage: counts => { usage = counts; options.onUsage?.(counts); },
       });
       status = "complete";

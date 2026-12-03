@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.2.1",
+  "version": "0.2.13",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,
@@ -63,6 +63,11 @@
     },
     "commands": [
       {
+        "command": "prophet.settings",
+        "title": "Open Settings",
+        "category": "Prophet"
+      },
+      {
         "command": "prophet.configure",
         "title": "Manage Models",
         "category": "Prophet"
@@ -78,6 +83,11 @@
         "category": "Prophet"
       },
       {
+        "command": "prophet.refreshWorkspacePrompts",
+        "title": "Refresh Workspace Prompts",
+        "category": "Prophet"
+      },
+      {
         "command": "prophet.attachSelection",
         "title": "Attach Selection to Chat",
         "category": "Prophet"
@@ -90,6 +100,11 @@
       {
         "command": "prophet.usage",
         "title": "Show Model Usage",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.modelCalls",
+        "title": "Show Model Calls",
         "category": "Prophet"
       },
       {
@@ -164,7 +179,7 @@
           "type": "string",
           "default": "",
           "scope": "application",
-          "description": "Additional instructions to append to Prophet's built-in IDE agent prompt."
+          "description": "Additional instructions to append to Prophet's IDE agent prompt."
         },
         "prophet.useWorkspaceRules": {
           "type": "boolean",
@@ -187,6 +202,13 @@
           "maximum": 2147483,
           "scope": "application",
           "description": "How long a model response may go without receiving data. Set to 0 to disable it."
+        },
+        "prophet.provider.detailedLogging": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Default for detailed call logging until changed in Prophet Settings. Payloads can include prompts and workspace content.",
+          "deprecationMessage": "Set detailed logging under Prophet Settings → Model Calls."
         },
         "prophet.inline.enabled": {
           "type": "boolean",

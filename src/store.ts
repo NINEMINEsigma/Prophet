@@ -1,0 +1,312 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { AgentTrace, ToolActivity } from "./agent/run";
+import type { Model } from "./models";
+import type { Message, Usage } from "./provider";
+
+export interface Conversation {
+  id: string;
+  title: string;
+  updated: number;
+}
+
+export interface Attachment {
+  label: string;
+  text: string;
+}
+
+export interface Turn {
+  id: string;
+  question: string;
+  attachment?: Attachment;
+  activity?: ToolActivity[];
+  answer: string;
+  modelLabel: string;
+  status: "running" | "complete" | "cancelled" | "failed" | "interrupted";
+  error?: string;
+}
+
+export interface TurnTarget {
+  id: string;
+  head: string;
+}
+
+type CallKind = "inline" | "commit" | "test";
+type Call = {
+  kind: CallKind;
+  modelLabel: string;
+  status: "complete" | "cancelled" | "failed";
+  usage: Usage;
+  duration: number;
+};
+
+export class Store {
+  private readonly db: DatabaseSync;
+
+  constructor(readonly filename: string) {
+    if (filename !== ":memory:") mkdirSync(dirname(filename), { recursive: true });
+    this.db = new DatabaseSync(filename);
+    try {
+      this.db.exec("PRAGMA busy_timeout = 1500; PRAGMA foreign_keys = ON;");
+      this.transaction(() => {
+        const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
+        if (version === 3) return;
+        if (version === 1 || version === 2) {
+          this.db.exec("ALTER TABLE turns ADD COLUMN agent TEXT; PRAGMA user_version = 3;");
+          return;
+        }
+        if (version !== 0) throw new Error("This Prophet database uses an unsupported schema version.");
+        this.db.exec(`
+          CREATE TABLE models (id TEXT PRIMARY KEY, definition TEXT NOT NULL) STRICT;
+          CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+          CREATE TABLE conversations (
+            id TEXT PRIMARY KEY, workspace TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL
+          ) STRICT;
+          CREATE INDEX conversations_workspace ON conversations(workspace, updated DESC);
+          CREATE TABLE turns (
+            id TEXT PRIMARY KEY, conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL, question TEXT NOT NULL, attachment TEXT, agent TEXT, answer TEXT NOT NULL DEFAULT '',
+            modelLabel TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
+            input INTEGER, output INTEGER, cached INTEGER, cacheWrite INTEGER, duration INTEGER,
+            UNIQUE (conversation, sequence)
+          ) STRICT;
+          CREATE TABLE calls (
+            id INTEGER PRIMARY KEY, kind TEXT NOT NULL, modelLabel TEXT NOT NULL, status TEXT NOT NULL,
+            input INTEGER, output INTEGER, cached INTEGER, cacheWrite INTEGER, duration INTEGER NOT NULL
+          ) STRICT;
+          PRAGMA user_version = 3;
+        `);
+      });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  private transaction<T>(operation: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  backup(destination: string) {
+    this.db.prepare("VACUUM INTO ?").run(destination);
+  }
+
+  models(): Model[] {
+    return this.db.prepare("SELECT definition FROM models ORDER BY rowid").all()
+      .map(row => JSON.parse(String(row.definition)) as Model);
+  }
+
+  saveModels(models: readonly Model[], previous: readonly Model[] = []) {
+    const current = new Map(previous.map(model => [model.id, model]));
+    const save = this.db.prepare(`
+      INSERT INTO models (id, definition) VALUES (?, ?)
+      ON CONFLICT(id) DO UPDATE SET definition = excluded.definition
+    `);
+    this.transaction(() => {
+      for (const model of models) {
+        const match = current.get(model.id);
+        if (match) this.replaceModel(match, model);
+        else save.run(model.id, JSON.stringify(model));
+      }
+    });
+  }
+
+  replaceModel(previous: Model, next: Model) {
+    const changed = this.db.prepare("UPDATE models SET definition = ? WHERE id = ? AND definition = ?")
+      .run(JSON.stringify(next), previous.id, JSON.stringify(previous));
+    if (!changed.changes) throw new Error("This model was changed in another window. Reopen Manage Models to refresh it.");
+  }
+
+  removeModel(model: Model) {
+    const changed = this.db.prepare("DELETE FROM models WHERE id = ? AND definition = ?")
+      .run(model.id, JSON.stringify(model));
+    if (!changed.changes) throw new Error("This model was changed in another window. Reopen Manage Models to refresh it.");
+  }
+
+  preference(key: string): string | undefined {
+    return this.db.prepare("SELECT value FROM preferences WHERE key = ?").get(key)?.value as string | undefined;
+  }
+
+  setPreference(key: string, value: string) {
+    this.db.prepare(`
+      INSERT INTO preferences (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(key, value);
+  }
+
+  conversations(workspace: string): Conversation[] {
+    return this.db.prepare(`
+      SELECT id, title, updated FROM conversations WHERE workspace = ? ORDER BY updated DESC, id
+    `).all(workspace) as unknown as Conversation[];
+  }
+
+  turnCount(conversation: string): number {
+    return Number(this.db.prepare("SELECT COUNT(*) AS count FROM turns WHERE conversation = ?").get(conversation)?.count);
+  }
+
+  turns(conversation: string, limit = -1): Turn[] {
+    return this.db.prepare(`
+      SELECT id, question, attachment, agent, answer, modelLabel, status, error FROM (
+        SELECT id, question, attachment, agent, answer, modelLabel, status, error, sequence
+        FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT ?
+      ) ORDER BY sequence
+    `).all(conversation, limit).map(({ agent, ...row }) => ({
+      ...(row as unknown as Turn),
+      attachment: decodeAttachment(row.attachment), activity: turnActivity(decodeAgent(agent)),
+      error: row.error === null ? undefined : String(row.error),
+    }));
+  }
+
+  answer(conversation: string, id: string): string | undefined {
+    return this.db.prepare("SELECT answer FROM turns WHERE conversation = ? AND id = ?")
+      .get(conversation, id)?.answer as string | undefined;
+  }
+
+  private target(workspace: string, conversation: string, target: TurnTarget) {
+    const row = this.db.prepare(`
+      SELECT t.question, t.attachment, t.sequence FROM turns t
+      JOIN conversations c ON c.id = t.conversation
+      WHERE c.workspace = ? AND c.id = ? AND t.id = ? AND ? = (
+        SELECT id FROM turns WHERE conversation = c.id ORDER BY sequence DESC LIMIT 1
+      )
+    `).get(workspace, conversation, target.id, target.head);
+    if (!row) throw new Error("This conversation changed in another window. Review the latest messages and try again.");
+    return {
+      question: String(row.question), attachment: decodeAttachment(row.attachment),
+      sequence: Number(row.sequence),
+    };
+  }
+
+  private removeTurns(conversation: string, sequence: number) {
+    this.db.prepare(`
+      INSERT INTO calls (kind, modelLabel, status, input, output, cached, cacheWrite, duration)
+      SELECT 'chat', modelLabel, status, input, output, cached, cacheWrite, duration FROM turns
+      WHERE conversation = ? AND sequence >= ? AND duration IS NOT NULL
+    `).run(conversation, sequence);
+    this.db.prepare("DELETE FROM turns WHERE conversation = ? AND sequence >= ?").run(conversation, sequence);
+  }
+
+  history(conversation: string, includeTools: boolean, before?: string): Message[] {
+    return this.db.prepare(`
+      SELECT question, attachment, agent, answer FROM turns
+      WHERE conversation = ? AND status = 'complete'
+        AND (? IS NULL OR sequence < (SELECT sequence FROM turns WHERE conversation = ? AND id = ?))
+      ORDER BY sequence
+    `).all(conversation, before ?? null, conversation, before ?? null).flatMap<Message>(row => {
+      const agent = includeTools ? decodeAgent(row.agent) : undefined;
+      return [
+        { role: "user", content: agent?.input ?? promptText(String(row.question), decodeAttachment(row.attachment)) },
+        ...(agent?.messages.length ? agent.messages : [{ role: "assistant" as const, content: String(row.answer) }]),
+      ];
+    });
+  }
+
+  rewind(workspace: string, conversation: string, target: TurnTarget) {
+    return this.transaction(() => {
+      const turn = this.target(workspace, conversation, target);
+      this.removeTurns(conversation, turn.sequence);
+      this.db.prepare("UPDATE conversations SET updated = ? WHERE id = ?").run(Date.now(), conversation);
+      return turn;
+    });
+  }
+
+  beginTurn(workspace: string, conversation: string, question: string, attachment: Attachment | undefined, model: Model,
+    options: { trace?: AgentTrace; replace?: TurnTarget } = {}) {
+    const title = Array.from(question.trim().replace(/\s+/g, " ")).slice(0, 70).join("");
+    return this.transaction(() => {
+      if (options.replace) this.removeTurns(conversation, this.target(workspace, conversation, options.replace).sequence);
+      this.db.prepare("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?, ?)")
+        .run(conversation, workspace, title, Date.now());
+      const updated = this.db.prepare("UPDATE conversations SET updated = ? WHERE id = ? AND workspace = ?")
+        .run(Date.now(), conversation, workspace);
+      if (!updated.changes) throw new Error("This conversation belongs to a different workspace.");
+      // A new request can resume a conversation left open in another extension host.
+      this.db.prepare("UPDATE turns SET status = 'interrupted' WHERE conversation = ? AND status = 'running'")
+        .run(conversation);
+      const history = this.history(conversation, Boolean(options.trace));
+      const id = randomUUID();
+      this.db.prepare(`
+        INSERT INTO turns (id, conversation, sequence, question, attachment, agent, modelLabel, status)
+        SELECT ?, ?, COALESCE(MAX(sequence), 0) + 1, ?, ?, ?, ?, 'running' FROM turns WHERE conversation = ?
+      `).run(id, conversation, question, attachment ? JSON.stringify(attachment) : null,
+        options.trace ? JSON.stringify(options.trace) : null, model.label, conversation);
+      return { id, history };
+    });
+  }
+
+  checkpoint(id: string, answer: string, usage: Usage, duration: number, status: Turn["status"], error?: string, trace?: AgentTrace) {
+    const saved = this.db.prepare(`
+      UPDATE turns SET answer = ?, status = ?, error = ?, input = ?, output = ?, cached = ?, cacheWrite = ?, duration = ?, agent = COALESCE(?, agent)
+      WHERE id = ? AND status = 'running'
+    `).run(answer, status, error ?? null, usage.input ?? null, usage.output ?? null,
+      usage.cached ?? null, usage.cacheWrite ?? null, duration, trace ? JSON.stringify(trace) : null, id);
+    return Boolean(saved.changes);
+  }
+
+  renameConversation(workspace: string, id: string, title: string) {
+    this.db.prepare("UPDATE conversations SET title = ? WHERE id = ? AND workspace = ?").run(title, id, workspace);
+  }
+
+  deleteConversation(workspace: string, id: string) {
+    this.db.prepare("DELETE FROM conversations WHERE id = ? AND workspace = ?").run(id, workspace);
+  }
+
+  recordCall(call: Call) {
+    this.db.prepare(`
+      INSERT INTO calls (kind, modelLabel, status, input, output, cached, cacheWrite, duration)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(call.kind, call.modelLabel, call.status, call.usage.input ?? null, call.usage.output ?? null,
+      call.usage.cached ?? null, call.usage.cacheWrite ?? null, call.duration);
+  }
+
+  usage() {
+    return this.db.prepare(`
+      WITH records AS (
+        SELECT 'chat' AS kind, modelLabel, status, input, output, cached, cacheWrite, duration FROM turns
+        UNION ALL
+        SELECT kind, modelLabel, status, input, output, cached, cacheWrite, duration FROM calls
+      )
+      SELECT kind, modelLabel, COUNT(*) AS requests,
+        SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END) AS completed,
+        SUM(input) AS input, SUM(output) AS output, SUM(cached) AS cached, SUM(cacheWrite) AS cacheWrite,
+        ROUND(AVG(duration)) AS avgDuration
+      FROM records GROUP BY kind, modelLabel ORDER BY modelLabel, kind
+    `).all();
+  }
+}
+
+function decodeAttachment(value: unknown): Attachment | undefined {
+  return typeof value === "string" ? JSON.parse(value) as Attachment : undefined;
+}
+
+function decodeAgent(value: unknown): AgentTrace | undefined {
+  return typeof value === "string" ? JSON.parse(value) as AgentTrace : undefined;
+}
+
+function turnActivity(trace: AgentTrace | undefined) {
+  if (!trace || trace.activity.every(tool => tool.request)) return trace?.activity;
+  // Older traces saved activity in execution order, with arguments only on assistant messages.
+  const calls = trace.messages.flatMap(message => message.role === "assistant" ? message.calls ?? [] : []);
+  return trace.activity.map((tool, index) => {
+    const call = calls[index];
+    return !tool.request && call?.name === tool.name
+      ? { ...tool, request: { id: call.id, arguments: call.arguments } } : tool;
+  });
+}
+
+export function promptText(question: string, attachment?: Attachment): string {
+  return attachment ? `${question}\n\nEditor selection (${attachment.label}):\n${attachment.text}` : question;
+}

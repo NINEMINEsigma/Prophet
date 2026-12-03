@@ -1,0 +1,12 @@
+.agents/**
+.github/**
+.vscode/**
+src/**
+scripts/**
+test/**
+output/**
+tsconfig.json
+**/*.js.map
+**/*.vsix
+.vscode-test/**
+.prophet-test/**

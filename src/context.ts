@@ -1,0 +1,88 @@
+import type { Message } from "./provider";
+import type { ToolDefinition } from "./provider-tools";
+
+export interface ContextUsage {
+  window?: number;
+  system: number;
+  tools: number;
+  conversation: number;
+  omittedTurns: number;
+  overBudget: boolean;
+}
+
+// Match local-cursor-server's text estimate and proportional context reserve.
+function textTokens(value: string): number {
+  const trimmed = value.trim();
+  let characters = 0;
+  let lines = 0;
+  for (const character of trimmed) {
+    characters++;
+    if (character === "\n") lines++;
+  }
+  return Math.ceil(characters / 4) + lines;
+}
+
+const messageTokens = (message: Message) => 8 + textTokens(message.content) + (message.role === "assistant"
+  ? (message.calls ? textTokens(JSON.stringify(message.calls)) : 0) + (message.replay ? textTokens(JSON.stringify(message.replay)) : 0)
+  : 0);
+const contextBudget = (window: number) => window - Math.floor(window / 10);
+const conversationTokens = (messages: readonly Message[]) => messages.reduce((sum, message) => sum + messageTokens(message), 0);
+
+function promptTokens(system: string, tools?: readonly ToolDefinition[]) {
+  const tokens = textTokens(system);
+  // Preserve the estimate for the combined system prompt and serialized tool definitions.
+  return { system: tokens, tools: tools ? textTokens(`${system}\n\n${JSON.stringify(tools)}`) - tokens : 0 };
+}
+
+function contextError(tokens: number, window: number) {
+  return new Error(`This request is estimated at ${tokens.toLocaleString()} input tokens, beyond the selected model's ${window.toLocaleString()}-token context window after its reserve. Shorten the input or use a model with a larger context window.`);
+}
+
+export function requireContext(messages: readonly Message[], system: string, window: number | undefined, tools?: readonly ToolDefinition[]) {
+  if (window === undefined) return;
+  const overhead = promptTokens(system, tools);
+  const tokens = overhead.system + overhead.tools + conversationTokens(messages);
+  if (tokens > contextBudget(window)) throw contextError(tokens, window);
+}
+
+function contextPlan(
+  history: readonly Message[], current: readonly Message[], system: string, window: number | undefined,
+  tools?: readonly ToolDefinition[],
+): { first: number; usage: ContextUsage } {
+  const overhead = promptTokens(system, tools);
+  let conversation = conversationTokens(current);
+  if (window === undefined) {
+    return { first: 0, usage: { ...overhead, conversation: conversation + conversationTokens(history), omittedTurns: 0, overBudget: false } };
+  }
+  let remaining = contextBudget(window) - overhead.system - overhead.tools - conversation;
+  const overBudget = remaining < 0;
+  const starts = history.flatMap((message, index) => message.role === "user" ? [index] : []);
+  let retained = starts.length;
+  let first = history.length;
+  while (retained > 0 && remaining > 0) {
+    const start = starts[retained - 1];
+    const tokens = conversationTokens(history.slice(start, first));
+    if (tokens > remaining) break;
+    remaining -= tokens;
+    conversation += tokens;
+    retained--;
+    first = start;
+  }
+  return { first, usage: { window, ...overhead, conversation, omittedTurns: retained, overBudget } };
+}
+
+export function previewContext(
+  history: readonly Message[], prompt: Message, system: string, window: number | undefined, tools?: readonly ToolDefinition[],
+): ContextUsage {
+  return contextPlan(history, [prompt], system, window, tools).usage;
+}
+
+export function conversationContext(
+  history: readonly Message[], prompt: Message, system: string, window: number | undefined,
+  continuation: readonly Message[] = [], tools?: readonly ToolDefinition[],
+) {
+  const current = [prompt, ...continuation];
+  const { first, usage } = contextPlan(history, current, system, window, tools);
+  if (window !== undefined && usage.overBudget) throw contextError(usage.system + usage.tools + usage.conversation, window);
+  return { messages: [...history.slice(first), ...current], omittedTurns: usage.omittedTurns, usage };
+}

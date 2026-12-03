@@ -1,0 +1,224 @@
+{
+  "name": "prophet",
+  "displayName": "Prophet",
+  "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
+  "version": "0.1.13",
+  "publisher": "prophet-local",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "vscode": "^1.109.0",
+    "node": ">=22.16.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Chat is available. Agent tools, workspace rules, editor context, inline completions and Git diff analysis require a trusted workspace."
+    }
+  },
+  "scripts": {
+    "build": "tsc -p . && esbuild src/webview/review.js --bundle --minify --target=es2022 --outfile=dist/review-webview.js",
+    "watch": "tsc -p . --watch",
+    "test": "npm run build && node --test test/*.test.cjs",
+    "vscode:prepublish": "npm run build",
+    "package": "node scripts/package.cjs"
+  },
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "prophet.inlineReview",
+        "displayName": "Prophet Inline Review",
+        "selector": [{ "filenamePattern": "*" }],
+        "priority": "option"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "prophet",
+          "title": "Prophet",
+          "icon": "media/prophet.svg"
+        }
+      ]
+    },
+    "views": {
+      "prophet": [
+        {
+          "id": "prophet.chat",
+          "name": "Chat",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "prophet.configure",
+        "title": "Manage Models",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.addModel",
+        "title": "Add Model",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.openChat",
+        "title": "Open Chat",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.attachSelection",
+        "title": "Attach Selection to Chat",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.generateCommit",
+        "title": "Draft Commit Message from Staged Changes",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.usage",
+        "title": "Show Model Usage",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.backup",
+        "title": "Back Up Local Data",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.openData",
+        "title": "Reveal Data Folder",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.reviewChanges",
+        "title": "Review Agent Changes",
+        "category": "Prophet"
+      },
+      {
+        "command": "prophet.review.keepBlock",
+        "title": "Keep Prophet Change",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prophet.review.undoBlock",
+        "title": "Undo Prophet Change",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "prophet.review.keepFile",
+        "title": "Keep Prophet Changes in File",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prophet.review.undoFile",
+        "title": "Undo Prophet Changes in File",
+        "icon": "$(discard)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "prophet.review.keepBlock", "when": "false" },
+        { "command": "prophet.review.undoBlock", "when": "false" },
+        { "command": "prophet.review.keepFile", "when": "false" },
+        { "command": "prophet.review.undoFile", "when": "false" }
+      ],
+      "scm/change/title": [
+        { "command": "prophet.review.keepBlock", "when": "originalResourceScheme == prophet-review", "group": "navigation@1" },
+        { "command": "prophet.review.undoBlock", "when": "originalResourceScheme == prophet-review", "group": "navigation@2" }
+      ],
+      "scm/resourceState/context": [
+        { "command": "prophet.review.keepFile", "when": "scmProvider == prophet-review && scmResourceGroup == pending", "group": "inline@1" },
+        { "command": "prophet.review.undoFile", "when": "scmProvider == prophet-review && scmResourceGroup == pending", "group": "inline@2" }
+      ],
+      "editor/context": [
+        {
+          "command": "prophet.attachSelection",
+          "when": "editorHasSelection && isWorkspaceTrusted",
+          "group": "navigation@90"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Prophet",
+      "properties": {
+        "prophet.dataDirectory": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Absolute path for Prophet's SQLite database. Leave blank to use VS Code extension storage. Reload the window after changing this."
+        },
+        "prophet.systemPrompt": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Additional instructions to append to Prophet's built-in IDE agent prompt."
+        },
+        "prophet.useWorkspaceRules": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Include .prophet/rules.md from the selected trusted workspace folder in chat requests."
+        },
+        "prophet.provider.requestTimeoutSeconds": {
+          "type": "integer",
+          "default": 3600,
+          "minimum": 0,
+          "maximum": 2147483,
+          "scope": "application",
+          "description": "Total model request timeout in seconds, including the stream. Set to 0 to disable it."
+        },
+        "prophet.provider.streamIdleTimeoutSeconds": {
+          "type": "integer",
+          "default": 1800,
+          "minimum": 0,
+          "maximum": 2147483,
+          "scope": "application",
+          "description": "How long a model response may go without receiving data. Set to 0 to disable it."
+        },
+        "prophet.inline.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Enable automatic inline completions. This sends nearby text from the active editor to the chosen model in trusted workspaces."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "diff": "^9.0.0",
+    "eventsource-parser": "^3.0.6",
+    "markdown-it": "^15.0.3",
+    "undici": "^7.30.2"
+  },
+  "devDependencies": {
+    "@codemirror/lang-javascript": "^6.2.5",
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@types/node": "^22.16.0",
+    "@types/vscode": "1.109.0",
+    "@vscode/vsce": "^4.1.1",
+    "codemirror": "^6.0.2",
+    "esbuild": "^0.28.2",
+    "typescript": "~5.9.3"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.10"
+    }
+  }
+}

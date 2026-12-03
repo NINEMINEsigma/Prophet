@@ -1,0 +1,828 @@
+(() => {
+  "use strict";
+  const vscode = acquireVsCodeApi();
+  const get = id => document.getElementById(id);
+  const scroller = get("scroller");
+  const turns = get("turns");
+  const question = get("question");
+  const model = get("model");
+  const modelPicker = get("model-picker");
+  const modelOptions = get("model-options");
+  const contextToggle = get("context-toggle");
+  const contextDetails = get("context-details");
+  const contextBar = get("context-bar");
+  const tokenCount = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 4 });
+  const attachment = get("attachment");
+  const notice = get("notice");
+  const liveAnswers = new Map();
+  const toolLists = new Map();
+  const paths = {
+    pencil: "m3 10-.5 3.5L6 13l7-7-3-3-7 7Zm6-6 3 3",
+    rewind: "M6 4 2.5 7.5 6 11M3 7.5h6a4 4 0 0 1 4 4v1",
+    keep: "m3.5 8 3 3 6-6",
+    undo: "m4.5 4.5 7 7m0-7-7 7",
+  };
+  let state;
+  let draft = vscode.getState() ?? {};
+  let modelSearch = "";
+  let lastModelKey = 0;
+  let contextRequest = 0;
+  let contextTimer;
+  let pendingFiles = [];
+
+  const send = (type, data) => vscode.postMessage({ type, ...data });
+
+  function keepDraft() {
+    if (!state) return;
+    draft = { conversation: state.conversation, question: question.value, beforeEdit: draft.beforeEdit };
+    vscode.setState(draft);
+  }
+
+  function submit() {
+    const value = question.value;
+    if (!state?.selected || state.busy || !value.trim()) return;
+    get("send").disabled = true;
+    notice.textContent = "";
+    send("send", { question: value });
+  }
+
+  function followScroll() {
+    const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 50;
+    return atBottom ? () => { scroller.scrollTop = scroller.scrollHeight; } : () => {};
+  }
+
+  function requestContext(delay = 0) {
+    clearTimeout(contextTimer);
+    const request = ++contextRequest;
+    if (!state?.selected || state.busy) return;
+    contextTimer = setTimeout(() => send("context", { request, question: question.value }), delay);
+  }
+
+  function renderContext(usage, pending = false) {
+    const scroll = followScroll();
+    const total = usage ? usage.system + usage.tools + usage.conversation : 0;
+    const percent = usage?.window ? total / usage.window * 100 : undefined;
+    const summary = percent === undefined ? "Context Usage" : `Context Usage · ${Math.round(percent)}% full`;
+    contextToggle.title = usage ? `${summary} · ~${tokenCount.format(total)} tokens` : summary;
+    contextToggle.setAttribute("aria-label", contextToggle.title);
+    contextToggle.classList.toggle("over-budget", Boolean(usage?.overBudget));
+    get("context-ring").setAttribute("stroke-dasharray", `${Math.min(100, percent ?? 0)} 100`);
+    get("context-summary").hidden = !usage;
+    get("context-breakdown").hidden = !usage;
+    contextBar.hidden = percent === undefined;
+    const note = get("context-note");
+    if (usage) {
+      get("context-percent").textContent = percent === undefined ? "Estimated" : `${Math.round(percent)}% full`;
+      const capacity = usage.window ? ` / ${tokenCount.format(usage.window)}` : "";
+      get("context-total").textContent = `~${tokenCount.format(total)}${capacity} tokens`;
+      const categories = ["system", "tools", "conversation"];
+      categories.forEach((category, index) => {
+        const count = usage[category];
+        get(`context-${category}`).textContent = tokenCount.format(count);
+        const segment = contextBar.children[index];
+        segment.hidden = !count;
+        segment.style.width = `${100 * count / Math.max(usage.window ?? 0, total, 1)}%`;
+      });
+      note.textContent = usage.overBudget ? "This input exceeds the model’s usable context window."
+        : usage.omittedTurns ? `${usage.omittedTurns} earlier ${usage.omittedTurns === 1 ? "turn excluded" : "turns excluded"} to fit the context window.`
+          : usage.window === undefined ? "Set a context window in Manage models to see the percentage." : "";
+    } else {
+      note.textContent = pending ? "Estimating context…" : "Context estimate unavailable.";
+    }
+    note.hidden = !note.textContent;
+    scroll();
+  }
+
+  function showContext(open, restoreFocus = false) {
+    const scroll = followScroll();
+    contextDetails.hidden = !open;
+    contextToggle.setAttribute("aria-expanded", String(open));
+    if (restoreFocus) contextToggle.focus({ preventScroll: true });
+    if (open) requestContext();
+    scroll();
+  }
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  }
+
+  function renderPendingFiles(files) {
+    if (JSON.stringify(files) === JSON.stringify(pendingFiles)) return;
+    pendingFiles = files;
+    const scroll = followScroll();
+    const panel = get("pending-review");
+    const list = get("pending-review-files");
+    const focused = document.activeElement?.dataset?.reviewId;
+    panel.hidden = files.length === 0;
+    get("pending-review-label").textContent = `Pending changes · ${files.length} ${files.length === 1 ? "file" : "files"}`;
+    get("undo-all").disabled = files.every(file => file.conflict);
+    get("undo-all").title = files.some(file => file.conflict) ? "Undo files without conflicts" : "Undo all files";
+    get("undo-all").setAttribute("aria-label", get("undo-all").title);
+    list.replaceChildren(...files.map(file => {
+      const { id, name, path, added, removed, conflict } = file;
+      const row = element("li", "pending-file-row");
+      const button = element("button", "pending-file");
+      button.type = "button";
+      button.title = path;
+      button.dataset.reviewId = id;
+      button.setAttribute("aria-label", `Review ${path}, ${added} added and ${removed} removed`);
+      button.append(element("span", "pending-file-name", name),
+        element("span", "pending-added", `+${added}`), element("span", "pending-removed", `−${removed}`));
+      button.addEventListener("click", () => send("review-file", { id }));
+      row.append(button, fileDecision(file, false), fileDecision(file, true));
+      return row;
+    }));
+    if (focused) Array.from(list.querySelectorAll("button")).find(button => button.dataset.reviewId === focused)?.focus();
+    scroll();
+  }
+
+  function actionGlyph(glyph) {
+    const ns = "http://www.w3.org/2000/svg";
+    const icon = document.createElementNS(ns, "svg");
+    icon.setAttribute("class", "glyph");
+    icon.setAttribute("viewBox", "0 0 16 16");
+    icon.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", paths[glyph]);
+    icon.append(path);
+    return icon;
+  }
+
+  function decideFiles(files, undo) {
+    notice.textContent = "";
+    send("review-files", { files: files.map(({ id, revision }) => ({ id, revision })), undo });
+  }
+
+  function fileDecision(file, undo) {
+    const glyph = undo ? "undo" : "keep";
+    const button = element("button", `icon pending-${glyph}`);
+    button.type = "button";
+    button.disabled = undo && file.conflict;
+    button.title = button.disabled ? `Resolve overlapping edits before undoing ${file.path}` : `${undo ? "Undo" : "Keep"} changes in ${file.path}`;
+    button.setAttribute("aria-label", button.title);
+    button.append(actionGlyph(glyph));
+    button.addEventListener("click", () => decideFiles([file], undo));
+    return button;
+  }
+
+  function turnAction(label, glyph, type, turn, head) {
+    const button = element("button", "icon");
+    button.type = "button";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.append(actionGlyph(glyph));
+    button.addEventListener("click", () => {
+      notice.textContent = "";
+      send(type, { id: turn.id, head, conversation: state.conversation, hasDraft: Boolean(question.value.trim() || state.attachment) });
+    });
+    return button;
+  }
+
+  function focusModelOption(option) {
+    option.focus({ preventScroll: true });
+    option.scrollIntoView({ block: "nearest" });
+  }
+
+  function renderModelOptions() {
+    const focused = document.activeElement;
+    const focusedId = modelOptions.contains(focused) ? focused.value : undefined;
+    if (focusedId !== undefined) model.focus({ preventScroll: true });
+    const options = state.models.map(profile => {
+      const option = element("button", "model-option");
+      option.type = "button";
+      option.tabIndex = -1;
+      option.value = profile.id;
+      option.title = profile.label;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(profile.id === state.selected));
+      option.append(element("span", "", profile.label));
+      return option;
+    });
+    modelOptions.replaceChildren(...options);
+    focusModelOption(options.find(option => option.value === focusedId)
+      ?? options.find(option => option.value === state.selected) ?? options[0]);
+  }
+
+  function openModelOptions() {
+    if (model.disabled) return;
+    modelOptions.hidden = false;
+    model.setAttribute("aria-expanded", "true");
+    renderModelOptions();
+  }
+
+  function closeModelOptions(restoreFocus = false) {
+    if (modelOptions.hidden) return;
+    if (restoreFocus) model.focus({ preventScroll: true });
+    modelOptions.hidden = true;
+    model.setAttribute("aria-expanded", "false");
+    modelSearch = "";
+  }
+
+  function searchModelOptions(event) {
+    if (event.key.length !== 1 || event.key === " " || event.isComposing
+      || event.ctrlKey || event.metaKey || event.altKey) return;
+    const key = event.key.toLocaleLowerCase();
+    const now = performance.now();
+    const extending = now - lastModelKey < 700 && modelSearch && modelSearch !== key;
+    modelSearch = extending ? modelSearch + key : key;
+    lastModelKey = now;
+    const options = [...modelOptions.children];
+    const start = options.indexOf(event.target) + (extending ? 0 : 1);
+    const match = [...options.slice(start), ...options.slice(0, start)]
+      .find(option => option.textContent.toLocaleLowerCase().startsWith(modelSearch));
+    if (match) focusModelOption(match);
+  }
+
+  function renderDiff(code, block) {
+    const lines = block.split(/\r?\n/);
+    const hasHunks = lines.some(line => line.startsWith("@@ "));
+    let before;
+    let after;
+    let beforeRemaining = 0;
+    let afterRemaining = 0;
+    let added = 0;
+    let removed = 0;
+    for (const line of lines) {
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      let number;
+      let change;
+      if (hunk) {
+        before = Number(hunk[1]);
+        beforeRemaining = Number(hunk[2] ?? 1);
+        after = Number(hunk[3]);
+        afterRemaining = Number(hunk[4] ?? 1);
+      } else if (line.startsWith("diff --git ")) {
+        beforeRemaining = afterRemaining = 0;
+      } else {
+        if (line.startsWith("+") && (afterRemaining || (!hasHunks && !line.startsWith("+++ ")))) {
+          change = "added";
+          if (afterRemaining) {
+            number = after++;
+            afterRemaining--;
+          }
+          added++;
+        } else if (line.startsWith("-") && (beforeRemaining || (!hasHunks && !line.startsWith("--- ")))) {
+          change = "removed";
+          if (beforeRemaining) {
+            number = before++;
+            beforeRemaining--;
+          }
+          removed++;
+        } else if (beforeRemaining && afterRemaining && line.startsWith(" ")) {
+          before++;
+          number = after++;
+          beforeRemaining--;
+          afterRemaining--;
+        }
+      }
+      const row = element("span", change ? "diff-line " + change : "diff-line");
+      if (hasHunks) {
+        const gutter = element("span", "line-number", number?.toString());
+        gutter.setAttribute("aria-hidden", "true");
+        row.append(gutter);
+      }
+      row.append(document.createTextNode(line));
+      code.append(row);
+    }
+    return { added, removed };
+  }
+
+  function codeCard(block, info) {
+    const [language, ...name] = info.split(/\s+/);
+    const diff = /^(diff|patch)$/i.test(language);
+    const card = element("figure", "code-card");
+    const pre = element("pre", diff ? "code diff" : "code");
+    const code = element("code");
+    pre.append(code);
+    if (diff) {
+      const { added, removed } = renderDiff(code, block);
+      const path = /^\+\+\+ (?!\/dev\/null)(?:b\/)?([^\t\r\n]+)/m.exec(block)?.[1]
+        ?? /^--- (?!\/dev\/null)(?:a\/)?([^\t\r\n]+)/m.exec(block)?.[1];
+      const header = element("figcaption", "code-heading");
+      header.append(element("strong", "", name.join(" ") || path || "Diff"));
+      if (added) header.append(element("span", "added", "+" + added));
+      if (removed) header.append(element("span", "removed", "−" + removed));
+      card.append(header);
+    } else {
+      code.textContent = block;
+      if (info) card.append(element("figcaption", "code-heading", info));
+    }
+    card.append(pre);
+    return card;
+  }
+
+  const markdown = window.markdownit({ html: false, breaks: true, linkify: true });
+  const workspaceLink = /^(?!\/)[^\\:#?\s]+(?:#L[1-9]\d*(?:-L?[1-9]\d*)?)?$/i;
+  const externalLink = /^(https?:\/\/|mailto:)/i;
+
+  function workspaceDestination(url) {
+    if (workspaceLink.test(url)) return url;
+    // Treat relative file citations like path.ts:3-5 as line anchors, never as URL schemes.
+    const match = /^(?!\/)([^\\:#?\s]*[./][^\\:#?\s]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(url);
+    if (!match) return;
+    const [, path, start, end] = match;
+    return `${path}#L${start}${end ? `-L${end}` : ""}`;
+  }
+
+  markdown.validateLink = url => externalLink.test(url) || Boolean(workspaceDestination(url));
+
+  // Recover line citations whose opening parenthesis was escaped by the model.
+  markdown.inline.ruler.before("link", "escaped_file_link", (state, silent) => {
+    const { src, pos, posMax, md } = state;
+    if (src[pos] !== "[" || src[pos - 1] === "!" || state.linkLevel) return false;
+    const labelEnd = md.helpers.parseLinkLabel(state, pos, true);
+    if (labelEnd < 0 || !src.startsWith("\\(", labelEnd + 1)) return false;
+    const destination = /^\\\(([^()\s\\]+)\\?\)/.exec(src.slice(labelEnd + 1, posMax));
+    if (!destination) return false;
+    const href = workspaceDestination(md.normalizeLink(md.utils.unescapeAll(destination[1])));
+    if (!href?.includes("#")) return false;
+
+    if (!silent) {
+      state.pos = pos + 1;
+      state.posMax = labelEnd;
+      state.push("link_open", "a", 1).attrSet("href", href);
+      state.linkLevel++;
+      md.inline.tokenize(state);
+      state.linkLevel--;
+      state.push("link_close", "a", -1);
+      state.posMax = posMax;
+    }
+    state.pos = labelEnd + 1 + destination[0].length;
+    return true;
+  });
+
+  const rules = markdown.renderer.rules;
+  rules.link_open = (tokens, index, options, env, renderer) => {
+    const token = tokens[index];
+    const href = token.attrGet("href");
+    const target = href && workspaceDestination(href);
+    if (target) {
+      token.attrSet("href", "#");
+      token.attrSet("data-workspace-link", target);
+      if (!token.attrGet("title")) token.attrSet("title", target);
+    }
+    return renderer.renderToken(tokens, index, options);
+  };
+  rules.fence = rules.code_block = (tokens, index) => {
+    const { content, info } = tokens[index];
+    return codeCard(content.replace(/\n$/, ""), markdown.utils.unescapeAll(info).trim()).outerHTML;
+  };
+  // Keep model-supplied image URLs from triggering loads when a reply is displayed.
+  rules.image = (tokens, index, options, env, renderer) =>
+    markdown.utils.escapeHtml(renderer.renderInlineAsText(tokens[index].children, options, env));
+
+  rules.table_open = () => '<div class="table-scroll"><table>';
+  rules.table_close = () => "</table></div>";
+  rules.th_open = rules.td_open = (tokens, index) => {
+    const token = tokens[index];
+    const align = /^text-align:(left|center|right)$/.exec(token.attrGet("style"))?.[1];
+    return align ? `<${token.tag} class="align-${align}">` : `<${token.tag}>`;
+  };
+
+  function formatAnswer(node, text) {
+    node.innerHTML = markdown.render(text);
+  }
+
+  turns.addEventListener("click", event => {
+    const link = event.target.closest(".answer a[data-workspace-link]");
+    if (!link) return;
+    event.preventDefault();
+    event.stopPropagation();
+    notice.textContent = "";
+    send("open-file-link", { href: link.dataset.workspaceLink });
+  });
+
+  const toolNames = {
+    list_files: "List files", search_text: "Search", read_file: "Read file", workspace_symbols: "Find symbols",
+    diagnostics: "Check diagnostics", replace_text: "Edit file", create_file: "Create file", run_terminal: "Run command",
+    ask_user: "Ask user", update_plan: "Plan",
+  };
+
+  function toolText(text, label) {
+    const pre = element("pre", "code", text);
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", label);
+    return pre;
+  }
+
+  function toolArguments(tool) {
+    try { return JSON.parse(tool.request?.arguments); } catch { return undefined; }
+  }
+
+  function editPreview(tool, args) {
+    const lines = text => text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];
+    let edit = tool.edit;
+    let label = args?.path || "Diff";
+    if (tool.name === "create_file" && typeof args?.content === "string") {
+      edit = { startLine: 1, before: [], after: lines(args.content) };
+    } else if (tool.name === "replace_text" && !edit && typeof args?.old_text === "string" && typeof args?.new_text === "string") {
+      const startLine = /^Edited [^\r\n]+:(\d+)\./.exec(tool.output)?.[1];
+      if (!startLine) return;
+      edit = { startLine: Number(startLine), before: lines(args.old_text), after: lines(args.new_text) };
+      label = "Requested change";
+    }
+    if (!edit) return;
+    const { before, after, startLine } = edit;
+    let first = 0;
+    let lastBefore = before.length;
+    let lastAfter = after.length;
+    while (first < lastBefore && first < lastAfter && before[first] === after[first]) first++;
+    while (first < lastBefore && first < lastAfter && before[lastBefore - 1] === after[lastAfter - 1]) {
+      lastBefore--;
+      lastAfter--;
+    }
+    const removed = before.slice(first, lastBefore);
+    const added = after.slice(first, lastAfter);
+    if (!removed.length && !added.length) return;
+    const line = startLine + first;
+    const hunk = `@@ -${removed.length ? line : line - 1},${removed.length} +${added.length ? line : line - 1},${added.length} @@`;
+    const card = codeCard([hunk, ...removed.map(text => "-" + text), ...added.map(text => "+" + text)].join("\n"), "diff " + label);
+    const pre = card.querySelector("pre");
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", "File changes");
+    return card;
+  }
+
+  function filePreview(output) {
+    const [heading, ...lines] = output.split("\n");
+    if (!lines.length || !/^\d+: /.test(lines[0])) return;
+    const card = element("figure", "code-card");
+    const pre = toolText("", "File contents");
+    pre.classList.add("diff");
+    const code = element("code");
+    for (const line of lines) {
+      const numbered = /^(\d+): ([\s\S]*)$/.exec(line);
+      const row = element("span", "diff-line");
+      if (numbered) {
+        const gutter = element("span", "line-number", numbered[1]);
+        gutter.setAttribute("aria-hidden", "true");
+        row.append(gutter, document.createTextNode(numbered[2]));
+      } else row.textContent = line;
+      code.append(row);
+    }
+    pre.append(code);
+    card.append(element("figcaption", "code-heading", heading), pre);
+    return card;
+  }
+
+  function planPreview(steps) {
+    if (!Array.isArray(steps) || !steps.length) return;
+    const list = element("ul", "tool-plan");
+    list.tabIndex = 0;
+    list.setAttribute("aria-label", "Plan steps");
+    const states = { complete: ["✓", "Complete"], in_progress: ["→", "In progress"], pending: ["○", "Pending"] };
+    for (const step of steps) {
+      if (typeof step?.title !== "string" || !Object.hasOwn(states, step.status)) return;
+      const [symbol, status] = states[step.status];
+      const item = element("li");
+      const marker = element("span", "tool-plan-marker", symbol);
+      marker.title = status;
+      marker.setAttribute("role", "img");
+      marker.setAttribute("aria-label", status);
+      item.append(marker, element("span", "", step.title));
+      list.append(item);
+    }
+    return list;
+  }
+
+  function createToolCard(initiallyOpen) {
+    const node = element("details", "tool");
+    const summary = element("summary");
+    const name = element("strong");
+    const title = element("span", "tool-title");
+    const status = element("span", "tool-status");
+    summary.append(name, title, status);
+    node.append(summary);
+    node.open = initiallyOpen;
+
+    let current;
+    let statusText;
+    let body;
+    let raw = false;
+    const heading = element("span", "", "Output");
+    const request = element("div", "tool-section-content");
+    const outputHeader = element("div", "tool-section-header", "Output");
+    const output = element("div", "tool-section-content");
+    const toggle = element("button", "subtle tool-view-toggle", "Raw");
+    toggle.type = "button";
+    toggle.title = "Show raw request and output";
+    toggle.setAttribute("aria-pressed", "false");
+
+    function renderRequest() {
+      const args = current.request?.arguments;
+      const meta = element("div", "tool-request-meta");
+      meta.append(element("code", "", current.name));
+      if (current.request?.id) meta.append(element("span", "", current.request.id));
+      request.replaceChildren(meta, args ? toolText(args, "Request arguments")
+        : element("div", "tool-placeholder", args === undefined ? "Arguments unavailable" : "No argument text"));
+    }
+
+    function renderOutput() {
+      if (current.output === undefined || current.output === "") {
+        output.replaceChildren(element("div", "tool-placeholder", current.output === "" || current.status !== "running" ? "No output" : statusText));
+        return;
+      }
+      let preview;
+      if (!raw && current.status === "complete") {
+        if (current.name === "read_file") preview = filePreview(current.output);
+        if (current.name === "update_plan") preview = planPreview(toolArguments(current)?.steps);
+        if (current.name === "replace_text" || current.name === "create_file") {
+          const diff = editPreview(current, toolArguments(current));
+          if (diff) {
+            output.replaceChildren(element("div", "tool-output-message", current.output), diff);
+            return;
+          }
+        }
+      }
+      output.replaceChildren(preview ?? toolText(current.output, "Tool output"));
+    }
+
+    function renderBody() {
+      if (!node.open || body) return;
+      body = element("div", "tool-body");
+      const header = element("div", "tool-section-header");
+      header.append(heading, toggle);
+      request.hidden = outputHeader.hidden = true;
+      body.append(header, request, outputHeader, output);
+      node.append(body);
+      renderOutput();
+    }
+
+    toggle.addEventListener("click", () => {
+      raw = !raw;
+      toggle.setAttribute("aria-pressed", String(raw));
+      toggle.title = raw ? "Show formatted preview" : "Show raw request and output";
+      heading.textContent = raw ? "Request" : "Output";
+      request.hidden = outputHeader.hidden = !raw;
+      if (raw) renderRequest();
+      renderOutput();
+    });
+    node.addEventListener("toggle", renderBody);
+
+    function update(tool, running) {
+      const message = tool.status === "running" ? (running ? "Running…" : "Interrupted") : tool.status === "failed" ? "Failed" : "Done";
+      const requestChanged = current?.request?.arguments !== tool.request?.arguments || current?.request?.id !== tool.request?.id;
+      const outputChanged = requestChanged || current?.output !== tool.output || statusText !== message;
+      current = tool;
+      statusText = message;
+      const label = Object.hasOwn(toolNames, tool.name) ? toolNames[tool.name] : tool.name;
+      if (name.textContent !== label) name.textContent = label;
+      if (title.textContent !== tool.title) title.textContent = title.title = tool.title;
+      if (status.textContent !== message) {
+        status.textContent = message;
+        status.className = tool.status === "running" && !running ? "tool-status" : `tool-status ${tool.status}`;
+      }
+      if (!body) renderBody();
+      else {
+        if (raw && requestChanged) renderRequest();
+        if (outputChanged) renderOutput();
+      }
+    }
+
+    return { node, update };
+  }
+
+  function renderActivity(list, activity = [], running) {
+    const { node, cards } = list;
+    node.hidden = activity.length === 0;
+    activity.forEach((tool, index) => {
+      let card = cards[index];
+      if (!card) {
+        card = createToolCard(tool.name === "update_plan" && index === activity.length - 1);
+        cards.push(card);
+        node.append(card.node);
+      }
+      card.update(tool, running);
+    });
+    for (const card of cards.splice(activity.length)) card.node.remove();
+  }
+
+  function renderTurns() {
+    const scroll = followScroll();
+    const inspect = document.activeElement?.closest(".tool") ? document.activeElement : undefined;
+    const cards = [];
+    const head = state.turns.at(-1)?.id;
+    const ids = new Set(state.turns.map(turn => turn.id));
+    for (const id of toolLists.keys()) if (!ids.has(id)) toolLists.delete(id);
+    liveAnswers.clear();
+    for (const turn of state.turns) {
+      const card = element("article", "turn");
+      const prompt = element("div", "prompt");
+      prompt.append(element("div", "text", turn.question));
+      if (turn.attachment) {
+        const details = element("details", "selection");
+        details.append(element("summary", "", turn.attachment.label), element("pre", "code", turn.attachment.text));
+        prompt.append(details);
+      }
+      if (!state.busy && !state.editing) {
+        const actions = element("div", "prompt-actions");
+        actions.append(turnAction("Edit message", "pencil", "edit", turn, head),
+          turnAction(turn.id === head ? "Withdraw to draft" : "Rewind to this message", "rewind", "rewind", turn, head));
+        prompt.append(actions);
+      }
+      const reply = element("div", "reply");
+      const meta = element("div", "meta");
+      meta.append(element("strong", "model-label", turn.modelLabel));
+      const running = turn.status === "running" && turn.id === state.activeTurn;
+      const status = {
+        running: running ? (turn.answer ? "Streaming…" : "Waiting for model…") : "Interrupted",
+        cancelled: "Stopped",
+        failed: "Failed",
+        interrupted: "Interrupted",
+      }[turn.status];
+      const statusLabel = element("span", "status", status);
+      if (status) meta.append(statusLabel);
+      if (turn.answer && !running) {
+        const copy = element("button", "subtle", "Copy");
+        copy.type = "button";
+        copy.setAttribute("aria-label", "Copy reply");
+        copy.addEventListener("click", () => send("copy", { id: turn.id }));
+        meta.append(copy);
+      }
+      const answer = element("div", "answer");
+      let activity = toolLists.get(turn.id);
+      if (!activity) {
+        activity = { node: element("div", "tool-list"), cards: [] };
+        toolLists.set(turn.id, activity);
+      }
+      renderActivity(activity, turn.activity, running);
+      formatAnswer(answer, turn.answer);
+      if (running) liveAnswers.set(turn.id, { answer, statusLabel, activity });
+      reply.append(meta, activity.node, answer);
+      if (turn.error) reply.append(element("p", turn.status === "complete" ? "status" : "error", turn.error));
+      card.append(prompt, reply);
+      cards.push(card);
+    }
+    turns.replaceChildren(...cards);
+    if (inspect?.isConnected) inspect.focus({ preventScroll: true });
+    scroll();
+  }
+
+  function render(incoming) {
+    const changed = state?.conversation !== incoming.conversation;
+    const modelChanged = state?.selected !== incoming.selected;
+    const wasBusy = state?.busy;
+    const wasEditing = state?.editing;
+    const previousTurns = state?.turns;
+    state = incoming;
+    if (changed) {
+      if (draft.conversation !== state.conversation) draft = {};
+      question.value = state.editing ? draft.question ?? "" : draft.beforeEdit ?? draft.question ?? "";
+    }
+    if (typeof state.draft === "string") {
+      if (state.editing && !wasEditing) draft.beforeEdit = question.value;
+      question.value = state.draft;
+      keepDraft();
+      notice.textContent = "";
+    } else if (state.accepted || (!changed && wasEditing && !state.editing)) {
+      question.value = draft.beforeEdit ?? "";
+      delete draft.beforeEdit;
+      keepDraft();
+      notice.textContent = "";
+    }
+    if (changed || wasBusy !== state.busy || wasEditing !== state.editing || state.accepted
+      || typeof state.draft === "string" || state.turns.length !== previousTurns?.length
+      || state.turns.some((turn, index) => turn.id !== previousTurns[index]?.id)) renderTurns();
+    if (changed) scroller.scrollTop = scroller.scrollHeight;
+    const configured = state.models.length > 0;
+    const selected = state.models.find(profile => profile.id === state.selected);
+    get("model-label").textContent = selected?.label ?? "Choose a model";
+    model.title = selected?.label ?? "";
+    model.setAttribute("aria-label", selected ? "Chat model: " + selected.label : "Chat model");
+    get("title").textContent = state.title ?? "New conversation";
+    get("title").title = state.title ?? "New conversation";
+    get("empty").hidden = Boolean(state.turns.length);
+    question.placeholder = state.turns.length ? "Add a follow-up" : "Ask about your code…";
+    get("welcome").textContent = configured ? "What are you working on?" : "Connect a model";
+    get("hint").textContent = configured
+      ? "Ask a question or attach a selection from the editor."
+      : "Add an API endpoint and model to start your first conversation.";
+    get("setup").hidden = configured;
+    get("earlier").hidden = !state.hasEarlier;
+    get("earlier").disabled = state.busy;
+    attachment.hidden = !state.attachment;
+    attachment.querySelector("span").textContent = state.attachment ?? "";
+    const mode = get("mode");
+    mode.hidden = !state.mode;
+    mode.textContent = { ask: "Ask", chat: "Chat", agent: "Agent" }[state.mode];
+    mode.title = { ask: "Read-only Ask · switch to Chat", chat: "Chat without tools · switch to Agent", agent: "Agent · switch to read-only Ask" }[state.mode] ?? "";
+    mode.setAttribute("aria-label", mode.title);
+    get("editing").hidden = !state.editing;
+    get("send").title = state.editing ? "Resend edited message (Ctrl/⌘+Enter)" : "Send message (Ctrl/⌘+Enter)";
+    get("send").setAttribute("aria-label", state.editing ? "Resend edited message" : "Send message");
+    for (const id of ["history", "new", "options", "attach", "detach", "mode", "cancel-edit"]) get(id).disabled = state.busy;
+    get("options").disabled ||= !state.title;
+    get("history").disabled ||= !state.hasHistory;
+    model.disabled = !configured || state.busy;
+    if (model.disabled || changed) closeModelOptions();
+    else if (!modelOptions.hidden) renderModelOptions();
+    question.disabled = !configured || (state.busy && !state.activeTurn);
+    if (changed || !state.selected) showContext(false);
+    contextToggle.hidden = !state.selected;
+    if (changed || modelChanged || state.contextUsage) renderContext(state.contextUsage, true);
+    requestContext();
+    get("send").hidden = state.busy;
+    get("send").disabled = !configured || state.busy;
+    get("stop").hidden = !state.busy;
+    if (state.accepted || typeof state.draft === "string"
+      || (wasBusy && !state.busy && !document.activeElement?.closest(".tool"))) question.focus();
+  }
+
+  window.addEventListener("message", ({ data }) => {
+    if (data.type === "state") render(data);
+    if (data.type === "pending-review") renderPendingFiles(data.files);
+    if (data.type === "context" && (state?.busy
+      ? data.turn && data.turn === state.activeTurn
+      : data.request === contextRequest)) renderContext(data.usage);
+    if (data.type === "text" && liveAnswers.has(data.turn)) {
+      const scroll = followScroll();
+      const { answer, statusLabel } = liveAnswers.get(data.turn);
+      statusLabel.textContent = "Streaming…";
+      formatAnswer(answer, data.answer);
+      scroll();
+    }
+    if (data.type === "activity" && liveAnswers.has(data.turn)) {
+      const scroll = followScroll();
+      const { activity, statusLabel } = liveAnswers.get(data.turn);
+      statusLabel.textContent = data.activity.at(-1)?.status === "running" ? "Using tools…" : "Waiting for model…";
+      renderActivity(activity, data.activity, true);
+      scroll();
+    }
+    if (data.type === "notice") {
+      notice.textContent = data.text;
+      notice.classList.toggle("status", Boolean(data.warning));
+      get("send").disabled = !state?.selected || state.busy;
+    }
+  });
+
+  document.querySelector("form").addEventListener("submit", event => { event.preventDefault(); submit(); });
+  get("pending-review-toggle").addEventListener("click", event => {
+    const scroll = followScroll();
+    const list = get("pending-review-files");
+    list.hidden = !list.hidden;
+    event.currentTarget.setAttribute("aria-expanded", String(!list.hidden));
+    scroll();
+  });
+  get("keep-all").addEventListener("click", () => decideFiles(pendingFiles, false));
+  get("undo-all").addEventListener("click", () => decideFiles(pendingFiles.filter(file => !file.conflict), true));
+  question.addEventListener("input", () => { keepDraft(); requestContext(200); });
+  contextToggle.addEventListener("click", () => showContext(contextDetails.hidden));
+  get("context-close").addEventListener("click", () => showContext(false, true));
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || contextDetails.hidden) return;
+    if (event.target === contextToggle || contextDetails.contains(event.target)) {
+      event.preventDefault();
+      showContext(false, true);
+    }
+  });
+  question.addEventListener("keydown", event => {
+    if (!event.isComposing && event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      submit();
+    }
+  });
+  for (const id of ["configure", "history", "new", "options", "attach", "detach", "stop", "earlier", "cancel-edit", "mode"]) {
+    get(id).addEventListener("click", () => { notice.textContent = ""; send(id); });
+  }
+  get("setup").addEventListener("click", () => send("setup"));
+  model.addEventListener("click", () => {
+    if (modelOptions.hidden) openModelOptions();
+    else closeModelOptions();
+  });
+  model.addEventListener("keydown", event => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    openModelOptions();
+  });
+  modelOptions.addEventListener("keydown", event => {
+    const option = event.target;
+    switch (event.key) {
+      case "ArrowDown": focusModelOption(option.nextElementSibling ?? option); break;
+      case "ArrowUp": focusModelOption(option.previousElementSibling ?? option); break;
+      case "Home": focusModelOption(modelOptions.firstElementChild); break;
+      case "End": focusModelOption(modelOptions.lastElementChild); break;
+      case "Escape":
+        closeModelOptions(true);
+        event.stopPropagation();
+        break;
+      default: searchModelOptions(event); return;
+    }
+    event.preventDefault();
+  });
+  modelOptions.addEventListener("click", event => {
+    const option = event.target.closest(".model-option");
+    if (!option) return;
+    closeModelOptions(true);
+    if (option.value !== state.selected) send("model", { id: option.value });
+  });
+  modelPicker.addEventListener("focusout", event => {
+    if (!modelPicker.contains(event.relatedTarget)) closeModelOptions();
+  });
+  document.addEventListener("pointerdown", event => {
+    if (!modelPicker.contains(event.target)) closeModelOptions();
+  });
+  send("ready");
+})();

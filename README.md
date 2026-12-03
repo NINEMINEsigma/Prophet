@@ -1,0 +1,86 @@
+# Prophet
+
+Prophet 是一个可独立安装的 VS Code 编程 Agent。它使用你配置的模型，在 VS Code 内搜索、读取和修改项目，在本地保存会话和用量，并提供可选的行内代码补全。
+
+## 安装与使用
+
+1. 在 VS Code 桌面版 1.109 或以上版本打开扩展视图菜单，选择 **Install from VSIX…**，安装 `output/` 里的 `prophet-<版本>.vsix`。
+2. 点击活动栏的 **Prophet**，或从命令面板运行 **Prophet: Open Chat** 打开聊天。选择 **Add a model** 打开添加表单。可以从输入框底部的 **Manage models** 图标或命令 **Prophet: Manage Models** 打开模型管理页。
+3. 选择模型类型和请求协议，填写服务器地址、模型名称和 API Key。已保存的 Key 会填入输入框，点 **显示** 可以查看。勾选 **使用完整请求地址** 时，请求使用所填地址。取消勾选后，所填地址作为 Base URL，发送时按协议追加路径。点击 **测试连接** 后，可从 **查看详情** 查看首字耗时、总耗时、输出 Token 和返回内容。服务未返回用量时，输出 Token 标为估算。
+4. 在输入框底部选择聊天模型并发送消息。选中编辑器内容后，可点击输入框的回形针图标，也可右键选择 **Prophet: Attach Selection to Chat**。当前选区会显示在输入框上方，发送前可以移除。
+
+| 协议 | 完整端点示例 |
+| --- | --- |
+| OpenAI Chat Completions | `https://api.openai.com/v1/chat/completions` |
+| OpenAI Responses | `https://api.openai.com/v1/responses` |
+| Anthropic Messages | `https://api.anthropic.com/v1/messages` |
+| 本机兼容服务（Chat Completions） | `http://127.0.0.1:11434/v1/chat/completions` |
+
+使用 `local-cursor-server` 时，可在它的设置中开启外部 API，将显示的 `http://127.0.0.1:<端口>/byok/v1` 填作 Prophet 的 Base URL，选择协议，填写外部 API Key，再从模型列表选择服务公布的模型 ID。Agent 的文件和终端工具在 VS Code 扩展宿主执行。也可以直接使用支持工具调用的模型端点。
+
+端点支持 HTTP 和 HTTPS，包括局域网服务。模型表单可以设置最大输出 Token、上下文窗口和推理强度，以及启用自定义 Headers 和额外参数。额外参数覆盖同名的请求默认值。例如，兼容服务需要旧式 Chat Completions 字段时，可以填 `{"max_tokens":1024}`，请求会使用该字段和原值。按 `local-cursor-server` 的规则，请求构造时会报告试图覆盖 `model`、`messages` 等由客户端生成的字段。额外参数和请求头中的 `{{SessionId}}` 会替换为当前会话 ID。
+
+总请求超时和流空闲超时沿用 `local-cursor-server` 的默认值（分别为 60 分钟和 30 分钟）。用 `prophet.provider.requestTimeoutSeconds` 和 `prophet.provider.streamIdleTimeoutSeconds` 调整，设为 `0` 可关闭对应计时。模型管理页的 **测试连接** 沿用原项目的 45 秒测试时限，也可随时点击 **取消请求**。生成聊天回复时可点击 **Stop response**。
+
+## VS Code 内的工作流
+
+- **会话**。侧栏支持中断流式回复、切换历史会话、重命名、删除和导出 Markdown。上下文窗口留空时，续聊会发送完整的已完成对话。设定模型上下文窗口后，Prophet 按原项目的 Token 估算方法和比例余量保留最近的完整轮次，并在聊天里标记本次省略的轮数。原始历史保存在本机。
+- **上下文用量**。输入框底部的环形按钮显示当前模型上下文的占用比例。点击可查看估算 Token 总数，以及系统提示词、工具定义和对话的用量。模型未设置上下文窗口时，详情仍会列出估算 Token。
+- **Agent**。在受信任工作区，模型可以列出文件、搜文本和符号、读取文件和诊断、创建或修改文件、更新计划和提问。终端命令需确认，运行后会把输出和退出码交回模型。多根工作区优先使用当前编辑器所在目录，模型也可以指定其他已打开的根目录。
+- **Ask 和 Chat**。输入框左下角可切换模式。Ask 提供只读项目工具。Chat 用于无需工具的对话或只支持纯文本的端点。
+- **消息操作**。点铅笔编辑并重新发送。点最后一条消息上的回退箭头可撤回为草稿，对较早消息执行回退会在确认后移除该条及后续消息，并将原文放回输入框。文件修改由 VS Code 的编辑器撤销或版本控制处理。
+- **流式回复**。模型端点通过 SSE 返回的文本会随生成显示。展开工具卡片可查看请求参数和输出。文件改动显示 Diff，文件读取显示行号，计划显示步骤状态。点击 **Raw** 可切换到原始参数和工具输出。端点返回完整 JSON 时，侧栏会标明返回方式。
+- **审阅 Agent 修改**。`replace_text` 和 `create_file` 执行后，Prophet 自动打开可编辑的单列审阅页。红底显示被删除的原文，绿底标出当前文件中的新增行。可直接编辑当前文件并用 `Ctrl+S` 或 `⌘S` 保存。改动块、聊天侧栏每个文件的行尾和列表顶部都提供 **✓** 保留和 **×** 撤销。与手动编辑重叠的改动会标为冲突，由你决定保留或手动处理。待审阅状态按工作区保存。
+- **工作区规则**。在用户设置里启用 `prophet.useWorkspaceRules` 后，受信任工作区可使用 `.prophet/rules.md`。多根工作区优先使用当前编辑器所属目录。通用提示词由 `prophet.systemPrompt` 控制。
+- **TAB 补全**。在模型管理页选中模型，点击 **用于 TAB 补全** 并启用补全。受信任工作区里的文件会出现行内建议，使用 VS Code 的补全快捷键接受。请求发送光标附近的文本，并按补全模型的输出设置处理完整的建议。
+- **提交信息**。在 Git 中暂存更改，再运行 **Prophet: Draft Commit Message from Staged Changes**。请求使用完整的暂存差异。如果已配置的上下文窗口放不下，Prophet 会提示。审阅后，草稿会填入源代码管理输入框。
+- **用量**。运行 **Prophet: Show Model Usage**，查看按模型和功能汇总的请求次数、Token、缓存和平均耗时。
+
+## 持久化与迁移
+
+扩展使用 VS Code 的本地扩展存储目录保存 `prophet.sqlite`。运行 **Prophet: Reveal Data Folder** 可以打开该目录。可通过用户设置 `prophet.dataDirectory` 指定绝对路径，重新加载窗口后生效。模型配置和用量以数据库为范围，会话历史按工作区区分。更改存储目录前，可以运行 **Prophet: Back Up Local Data**，将数据库备份到一个新文件。恢复时关闭使用该目录的所有 VS Code 窗口，在目标目录放置名为 `prophet.sqlite` 的备份副本，再打开窗口。恢复后进入原工作区，使用 **History** 查找会话。
+
+API Key 和自定义请求头存放在 VS Code SecretStorage。SQLite 备份和 **导出 Prophet 配置** 生成的 JSON 会保留完整模型端点和查询参数。换电脑或 VS Code 用户数据目录时，请在模型管理页重新填写凭据。对话、选区和工具结果以明文保存在本机 SQLite 中。Agent 会把选区和完成任务所需的工具结果发送给配置的模型服务。
+
+从原项目迁移时，先准备 `cursor-byok.db` 的一致备份，在模型管理页展开 **导入与导出**，选择 **从 local-cursor-server 导入模型和 API Key**。导入会保留源配置的 `base_url` 和 `use_full_url`，并把 API Key 和自定义请求头存入 VS Code SecretStorage。导入结束后可以在状态栏查看保存或更新的密钥数。重复导入会更新可唯一匹配的记录并保留选择状态，也可以把旧版保存为完整请求路径的记录恢复成 Base URL。**导入 Prophet 配置** 用于导入 Prophet 导出的无凭据 JSON。历史、证书、代理和插件继续保存在原项目的数据目录。
+
+## 开发与打包
+
+需要 Node.js 22.16+ 和 npm。使用 VS Code 打开项目，按 F5 启动扩展开发宿主。
+
+```sh
+npm ci
+npm test
+npm run package
+```
+
+每次成功打包都会推进小版本，并生成 `output/prophet-<版本>.vsix`。需要手动指定大版本、中版本或修饰符时，使用 `npm run package -- --major 1`、`npm run package -- --minor 2` 或 `npm run package -- --modifier beta.1`。用 `npm run package -- --stable` 去掉当前修饰符。
+
+```text
+src/
+├── extension.ts       # 扩展入口、命令及服务生命周期
+├── chat.ts            # 会话、编辑器选区与聊天侧栏消息
+├── context.ts         # 按模型上下文窗口计算输入预算
+├── agent/
+│   ├── prompt.ts      # 模式提示词与当前 IDE 上下文
+│   ├── run.ts         # 模型调用、工具执行和续跑循环
+│   ├── tools.ts       # VS Code 工作区工具
+│   └── terminal.ts    # 命令确认和终端执行
+├── models.ts          # 模型、端点与凭据的校验
+├── model-manager.ts   # 配置、模型测试、导入导出与 SecretStorage
+├── model-panel.ts     # 模型管理编辑器及表单消息
+├── import-cursor.ts   # 只读导入 local-cursor-server 的模型配置
+├── model-import.ts    # 模型导出格式与重导入匹配
+├── provider.ts        # 三种协议的请求、流式响应与用量
+├── provider-tools.ts  # 工具定义、调用与结果的协议转换
+├── store.ts           # SQLite 会话、配置、用量及备份
+├── review.ts          # 编辑器差异、审阅操作及工作区存储
+├── review-state.ts    # 待审阅改动的范围和冲突计算
+└── editor.ts          # 行内补全与 Git 提交草稿
+media/                # 模型管理编辑器、聊天侧栏及活动栏图标
+test/                 # 协议、SQLite 持久化与模型导入测试
+```
+
+请求从 VS Code 扩展宿主发往配置的端点，流式文本和工具进度回到侧栏。Agent 将 VS Code 工具执行结果交回模型，继续生成，SQLite 在执行过程中保存会话检查点。项目参考 `local-cursor-server` 的分模式提示词、工具清单和模型执行循环，使用 VS Code 扩展 API 实现客户端工具。
+
+MIT 许可。保留 `local-cursor-server` 和上游 [cursor-byok](https://github.com/leookun/cursor-byok) 的版权声明，见 `LICENSE`。

@@ -1,0 +1,96 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { mkdir, mkdtemp, rm, stat, symlink, writeFile } = require("node:fs/promises");
+const Module = require("node:module");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const { runInNewContext } = require("node:vm");
+const markdownIt = require("markdown-it");
+
+test("chat renders standard and escaped workspace citations with the original link label", () => {
+  let markdown;
+  const stub = { addEventListener() {} };
+  runInNewContext(readFileSync(join(__dirname, "../media/chat.js"), "utf8"), {
+    document: { getElementById: () => stub, querySelector: () => stub, addEventListener() {} },
+    window: {
+      markdownit: options => (markdown = markdownIt(options)),
+      addEventListener() {},
+    },
+    acquireVsCodeApi: () => ({ getState() {}, postMessage() {} }),
+  });
+
+  const expected = '<a href="#" data-workspace-link="loopengine/main.py#L10" title="loopengine/main.py#L10"><code>loopengine/__main__.py:10</code></a>';
+  for (const suffix of ["(loopengine/main.py#L10)", "\\(loopengine/main.py#L10)", "\\(loopengine/main.py#L10\\)"]) {
+    assert.equal(markdown.renderInline("[`loopengine/__main__.py:10`]" + suffix), expected);
+  }
+  assert.match(markdown.renderInline("[source](./main.py#L8-L12)"), /data-workspace-link="\.\/main\.py#L8-L12"/);
+  assert.match(markdown.renderInline("[prophet-test.txt](prophet-test.txt:3)"), /data-workspace-link="prophet-test\.txt#L3"[^>]*>prophet-test\.txt<\/a>/);
+  assert.match(markdown.renderInline("[source]\\(src/main.py:8-12\\)"), /data-workspace-link="src\/main\.py#L8-L12"/);
+  assert.match(markdown.renderInline("[README](README.md)"), /data-workspace-link="README.md"/);
+  assert.match(markdown.renderInline("[site](https://example.org)"), /href="https:\/\/example.org"/);
+  assert.doesNotMatch(markdown.renderInline("[command](command:workbench.action.closeActiveEditor)"), /<a /);
+  assert.doesNotMatch(markdown.renderInline("[internal](command:3)"), /<a /);
+  assert.doesNotMatch(markdown.renderInline("`[source]\\(main.py#L10)`"), /<a /);
+  assert.equal(markdown.renderInline("[label]\\(literal text)"), "[label](literal text)");
+});
+
+test("clicked file links open the Markdown destination at the requested line within the workspace", async context => {
+  const directory = await mkdtemp(join(tmpdir(), "prophet-chat-links-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const toUri = fsPath => ({ fsPath, scheme: "file", authority: "", toString: () => fsPath });
+  const folders = ["primary", "secondary"].map((name, index) => ({ index, name, uri: toUri(join(directory, name)) }));
+  for (const folder of folders) await mkdir(join(folder.uri.fsPath, "loopengine"), { recursive: true });
+  const relativePath = join("loopengine", "main.py");
+  const primary = join(folders[0].uri.fsPath, relativePath);
+  const secondary = join(folders[1].uri.fsPath, relativePath);
+  const lines = Array.from({ length: 15 }, (_, index) => `line ${index + 1}`);
+  await Promise.all([primary, secondary].map(file => writeFile(file, lines.join("\n"))));
+  const outside = join(directory, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "secret.txt"), "outside the workspace");
+  await symlink(outside, join(folders[0].uri.fsPath, "external"), "junction");
+
+  const shown = [];
+  const vscode = {
+    Uri: { joinPath: (uri, ...rest) => toUri(join(uri.fsPath, ...rest)) },
+    FileType: { File: 1, Directory: 2 },
+    Range: class { constructor(...positions) { this.positions = positions; } },
+    workspace: {
+      workspaceFolders: folders,
+      fs: { stat: async uri => ({ type: (await stat(uri.fsPath)).isFile() ? 1 : 2 }) },
+      openTextDocument: async uri => ({ uri, lineCount: lines.length, lineAt: line => ({ text: lines[line] }) }),
+    },
+    TabInputCustom: class {},
+    window: {
+      tabGroups: { activeTabGroup: {} },
+      showTextDocument: async (document, options) => shown.push([document.uri.fsPath, options.selection?.positions]),
+    },
+  };
+  const originalLoad = Module._load;
+  let Chat;
+  try {
+    Module._load = function (name, ...args) {
+      return name === "vscode" ? vscode : originalLoad.call(this, name, ...args);
+    };
+    ({ Chat } = require("../dist/chat"));
+  } finally {
+    Module._load = originalLoad;
+  }
+  const chat = new Chat({ workspaceState: { get: () => undefined } }, { conversations: () => [] }, {});
+  chat.busy = true;
+  const open = href => chat.receive({ type: "open-file-link", href });
+
+  await open("loopengine/main.py#L10");
+  await open("secondary/loopengine/main.py#L12-L20");
+  await open("loopengine/main.py");
+  await open("%2e%2e/outside/secret.txt#L1");
+  await open("%2foutside/secret.txt#L1");
+  await open("command:workbench.action.closeActiveEditor");
+  await assert.rejects(open("external/secret.txt#L1"), /File not found in this workspace/);
+  assert.deepEqual(shown, [
+    [primary, [9, 0, 9, 0]],
+    [secondary, [11, 0, 14, lines[14].length]],
+    [primary, undefined],
+  ]);
+});

@@ -1,0 +1,291 @@
+import { realpath } from "node:fs/promises";
+import { isAbsolute, posix, relative, sep } from "node:path";
+import * as vscode from "vscode";
+import { asObject } from "../models";
+import type { ToolCall, ToolDefinition } from "../provider-tools";
+import type { ChangeReview } from "../review";
+import type { AgentMode } from "./prompt";
+import type { ToolExecution } from "./run";
+import { runTerminal } from "./terminal";
+
+const ignored = "**/{.git,.hg,.svn,.venv,node_modules,vendor,dist,build,target,coverage,__pycache__}/**";
+const credentials = /^(?:\.env(?:$|\.(?!example$|sample$|template$))|\.npmrc$|\.pypirc$|id_(?:rsa|ed25519)(?:$|\.pem$))|\.(?:key|pfx|p12)$/i;
+const string = { type: "string" };
+const integer = { type: "integer", minimum: 1 };
+const pathProperty = { ...string, description: "Path relative to the selected workspace folder." };
+const flag = { ...string, description: "VS Code glob relative to the selected folder, e.g. **/*.ts." };
+
+function definition(name: string, description: string, properties: Record<string, unknown>, required: string[] = []): ToolDefinition {
+  return { name, description, parameters: { type: "object", required, additionalProperties: false, properties: {
+    folder: { ...string, description: "Optional workspace folder name. Defaults to the active workspace folder." }, ...properties,
+  } } };
+}
+
+const readTools = [
+  definition("list_files", "Find paths in the workspace. Start with a directory or a file glob to orient yourself.", { directory: pathProperty, glob: flag }),
+  definition("search_text", "Search files for a literal string. Returns paths, line numbers and matching lines. Narrow the glob for large projects.", { query: string, glob: flag }, ["query"]),
+  definition("read_file", "Read numbered lines from a UTF-8 text file, including unsaved changes in an open editor.", { path: pathProperty, start_line: integer, end_line: integer }, ["path"]),
+  definition("workspace_symbols", "Find definitions using VS Code language providers. Returns workspace paths and line numbers.", { query: string }, ["query"]),
+  definition("diagnostics", "Read VS Code Problems for a workspace file or folder. Returns severity, message and line number.", { path: pathProperty }),
+];
+
+const actionTools = [
+  definition("replace_text", "Replace one exact, unique excerpt in a workspace file using the editor. Read it first and include enough context to identify the match.",
+    { path: pathProperty, old_text: string, new_text: string }, ["path", "old_text", "new_text"]),
+  definition("create_file", "Create a new file in the workspace without overwriting an existing file.", { path: pathProperty, content: string }, ["path", "content"]),
+  definition("run_terminal", "Run a shell command from the workspace root after user approval. Returns the command's exit code and output. Use for builds, tests and other project commands.", { command: string }, ["command"]),
+  definition("update_plan", "Show or update the user's working plan for a task with several steps.", { steps: { type: "array", maxItems: 12, items: {
+    type: "object", required: ["title", "status"], additionalProperties: false, properties: { title: string, status: { type: "string", enum: ["pending", "in_progress", "complete"] } },
+  } } }, ["steps"]),
+];
+
+const questionTool = definition("ask_user", "Ask one concise question when a meaningful decision or essential information is missing.", { question: string }, ["question"]);
+
+export function workspaceToolDefinitions(mode: AgentMode): readonly ToolDefinition[] {
+  return mode === "agent" ? [...readTools, ...actionTools, questionTool] : [...readTools, questionTool];
+}
+
+function required(args: Record<string, unknown>, key: string, allowEmpty = false) {
+  const value = args[key];
+  if (typeof value !== "string" || (!allowEmpty && !value.trim())) throw new Error(`Expected a value for ${key}.`);
+  if (value.length > 100_000) throw new Error(`${key} is too long for a single tool call.`);
+  return value;
+}
+
+function limited(value: string, length = 15_000) {
+  return value.length <= length ? value : `${value.slice(0, length)}\n[Output shortened. Narrow the request for more detail.]`;
+}
+
+function relativePath(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
+  if (uri.scheme !== folder.uri.scheme || uri.authority !== folder.uri.authority) return;
+  const path = uri.scheme === "file" ? relative(folder.uri.fsPath, uri.fsPath).split(sep).join("/") : posix.relative(folder.uri.path, uri.path);
+  if (path === ".." || path.startsWith("../") || posix.isAbsolute(path) || /^[a-z]:/i.test(path)) return;
+  return path;
+}
+
+export async function inFolder(folder: vscode.WorkspaceFolder, uri: vscode.Uri, creating = false) {
+  const path = relativePath(folder, uri);
+  if (path === undefined || path.split("/").some(part => part === ".git" || credentials.test(part))) {
+    throw new Error("This path is outside the accessible workspace files.");
+  }
+  const parent = vscode.Uri.joinPath(uri, "..");
+  if (folder.uri.scheme === "file") {
+    const [root, target] = await Promise.all([realpath(folder.uri.fsPath), realpath((creating ? parent : uri).fsPath)]);
+    const resolved = relative(root, target);
+    if (isAbsolute(resolved) || resolved === ".." || resolved.startsWith(`..${sep}`)) throw new Error("This path resolves outside the workspace.");
+  } else {
+    const parts = path.split("/").filter(Boolean);
+    if (creating) parts.pop();
+    let current = folder.uri;
+    for (const part of parts) {
+      current = vscode.Uri.joinPath(current, part);
+      if ((await vscode.workspace.fs.stat(current)).type & vscode.FileType.SymbolicLink) throw new Error("This tool cannot follow symbolic links in a remote workspace.");
+    }
+  }
+}
+
+export function uriFor(folder: vscode.WorkspaceFolder, path: string) {
+  const portable = path.replaceAll("\\", "/");
+  if (/^(?:\/|[a-z]:)/i.test(portable) || portable.split("/").includes("..")) throw new Error("Use a path relative to the workspace folder.");
+  return vscode.Uri.joinPath(folder.uri, portable);
+}
+
+function sameUri(left: vscode.Uri, right: vscode.Uri) {
+  return left.scheme === "file" && right.scheme === "file" ? relative(left.fsPath, right.fsPath) === "" : left.toString() === right.toString();
+}
+
+async function fileText(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
+  await inFolder(folder, uri);
+  const open = vscode.workspace.textDocuments.find(document => sameUri(document.uri, uri));
+  if (open?.isDirty) return open.getText();
+  const stat = await vscode.workspace.fs.stat(uri);
+  if (!(stat.type & vscode.FileType.File) || stat.size > 1_000_000) throw new Error("Choose a text file smaller than 1 MB.");
+  const source = open?.getText() ?? new TextDecoder("utf8", { fatal: true }).decode(await vscode.workspace.fs.readFile(uri));
+  if (source.includes("\0")) throw new Error("This file contains binary data.");
+  return source;
+}
+
+export class WorkspaceTools {
+  readonly definitions: readonly ToolDefinition[];
+
+  constructor(private readonly active: vscode.WorkspaceFolder, mode: AgentMode, private readonly signal: AbortSignal,
+    private readonly review: ChangeReview) {
+    this.definitions = workspaceToolDefinitions(mode);
+  }
+
+  private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
+    const source = new vscode.CancellationTokenSource();
+    const abort = () => source.cancel();
+    this.signal.addEventListener("abort", abort, { once: true });
+    try {
+      this.signal.throwIfAborted();
+      return await run(source.token);
+    } finally {
+      this.signal.removeEventListener("abort", abort);
+      source.dispose();
+    }
+  }
+
+  private async files(folder: vscode.WorkspaceFolder, args: Record<string, unknown>, max: number) {
+    const base = typeof args.directory === "string" ? uriFor(folder, args.directory) : folder.uri;
+    await inFolder(folder, base);
+    const glob = typeof args.glob === "string" && args.glob ? args.glob : "**/*";
+    const found = await this.withToken(token => vscode.workspace.findFiles(new vscode.RelativePattern(base, glob), ignored, max + 1, token));
+    return { files: found.slice(0, max).flatMap(uri => {
+      const path = relativePath(folder, uri);
+      return path && !path.split("/").some(part => credentials.test(part)) ? [{ uri, path }] : [];
+    }).sort((a, b) => a.path.localeCompare(b.path)), shortened: found.length > max };
+  }
+
+  private async search(folder: vscode.WorkspaceFolder, args: Record<string, unknown>) {
+    const query = required(args, "query").toLowerCase();
+    const { files, shortened } = await this.files(folder, args, 600);
+    const lines: string[] = [];
+    let limit = false;
+    for (const { uri, path } of files) {
+      this.signal.throwIfAborted();
+      let source: string;
+      try { source = await fileText(folder, uri); } catch { continue; }
+      const rows = source.split(/\r?\n/);
+      for (const [index, line] of rows.entries()) {
+        if (!line.toLowerCase().includes(query)) continue;
+        lines.push(`${path}:${index + 1}: ${line.slice(0, 360)}`);
+        if (lines.length === 80) { limit = true; break; }
+      }
+      if (limit) break;
+    }
+    return `${lines.join("\n") || "No matches in the searched files."}${shortened || limit ? "\n[Search limited. Use a narrower glob to inspect more files.]" : ""}`;
+  }
+
+  private async read(folder: vscode.WorkspaceFolder, args: Record<string, unknown>) {
+    const path = required(args, "path");
+    const lines = (await fileText(folder, uriFor(folder, path))).split(/\r?\n/);
+    const start = Number.isSafeInteger(args.start_line) ? Math.max(1, Number(args.start_line)) : 1;
+    const requestedEnd = Number.isSafeInteger(args.end_line) ? Number(args.end_line) : start + 249;
+    if (requestedEnd < start) throw new Error("end_line must be greater than or equal to start_line.");
+    const end = Math.min(requestedEnd, start + 249, lines.length);
+    if (start > end) throw new Error(`The file has only ${lines.length} lines.`);
+    return `${path} (${start}–${end} of ${lines.length} lines)\n${lines.slice(start - 1, end).map((line, index) => `${start + index}: ${line}`).join("\n")}`;
+  }
+
+  private async edit(folder: vscode.WorkspaceFolder, args: Record<string, unknown>, create: boolean): Promise<ToolExecution> {
+    const path = required(args, "path");
+    const uri = uriFor(folder, path);
+    await inFolder(folder, uri, create);
+    const change = new vscode.WorkspaceEdit();
+    if (create) {
+      const content = required(args, "content", true);
+      change.createFile(uri, { overwrite: false, ignoreIfExists: false });
+      change.insert(uri, new vscode.Position(0, 0), content);
+      this.signal.throwIfAborted();
+      if (!await vscode.workspace.applyEdit(change)) throw new Error("VS Code could not create the file. It may already exist.");
+      const document = await vscode.workspace.openTextDocument(uri);
+      this.review.created(document, content);
+      const saved = await document.save();
+      this.review.reveal(document, 0);
+      return { text: `Created ${path}.${saved ? "" : " The new editor buffer is unsaved."}` };
+    }
+
+    const document = await vscode.workspace.openTextDocument(uri);
+    const old = required(args, "old_text");
+    const replacement = required(args, "new_text", true);
+    const source = document.getText();
+    const newline = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
+    const excerpt = old.replace(/\r\n|\r|\n/g, newline);
+    const index = source.indexOf(excerpt);
+    if (index < 0 || source.indexOf(excerpt, index + 1) >= 0) throw new Error("The exact excerpt must occur once. Read the current file and include more surrounding text if needed.");
+    const wasDirty = document.isDirty;
+    const position = document.positionAt(index);
+    const end = document.positionAt(index + excerpt.length);
+    const firstLine = document.lineAt(position.line);
+    const lastLine = document.lineAt(end.line);
+    const applied = replacement.replace(/\r\n|\r|\n/g, newline);
+    const before = document.getText(new vscode.Range(firstLine.range.start, lastLine.range.end));
+    const after = firstLine.text.slice(0, position.character) + applied + lastLine.text.slice(end.character);
+    change.replace(uri, new vscode.Range(position, end), applied);
+    this.signal.throwIfAborted();
+    const edited = await this.review.replace(document, index, index + excerpt.length, applied, () => vscode.workspace.applyEdit(change));
+    if (!edited) throw new Error("VS Code rejected the edit. Read the file again before retrying.");
+    const saved = !wasDirty && await document.save();
+    this.review.reveal(document, position.line);
+    return {
+      text: `Edited ${path}:${position.line + 1}.${saved ? "" : " This editor buffer has unsaved changes."}`,
+      edit: { startLine: position.line + 1, before: before.split(/\r\n|\r|\n/), after: after.split(/\r\n|\r|\n/) },
+    };
+  }
+
+  async run(call: ToolCall): Promise<ToolExecution> {
+    try {
+      this.signal.throwIfAborted();
+      if (!vscode.workspace.isTrusted) throw new Error("Workspace tools require a trusted workspace.");
+      if (!this.definitions.some(tool => tool.name === call.name)) throw new Error("This tool is unavailable in the current mode.");
+      const value: unknown = JSON.parse(call.arguments || "{}");
+      const args = asObject(value);
+      if (args !== value) throw new Error("Tool arguments must be a JSON object.");
+      const folder = args.folder === undefined ? this.active : vscode.workspace.workspaceFolders?.find(item => item.name === args.folder);
+      if (!folder) throw new Error("Choose one of the current workspace folders.");
+      const result = await this.execute(call.name, folder, args);
+      const execution: ToolExecution = typeof result === "string" ? { text: result } : result;
+      const text = limited(execution.text);
+      return { ...execution, text, output: execution.output ?? (text === execution.text ? undefined : execution.text) };
+    } catch (error) {
+      this.signal.throwIfAborted();
+      const output = error instanceof Error ? error.message : "Tool failed.";
+      return { text: limited(output), output, error: true };
+    }
+  }
+
+  private async execute(name: string, folder: vscode.WorkspaceFolder, args: Record<string, unknown>): Promise<string | ToolExecution> {
+    switch (name) {
+      case "list_files": {
+        const { files, shortened } = await this.files(folder, args, 200);
+        return `${files.map(file => file.path).join("\n") || "No matching files."}${shortened ? "\n[Results shortened. Search a directory or use a narrower glob.]" : ""}`;
+      }
+      case "search_text": return this.search(folder, args);
+      case "read_file": return this.read(folder, args);
+      case "workspace_symbols": {
+        const symbols = await vscode.commands.executeCommand<vscode.SymbolInformation[]>("vscode.executeWorkspaceSymbolProvider", required(args, "query"));
+        return symbols?.flatMap(symbol => {
+          const path = relativePath(folder, symbol.location.uri);
+          return path && symbol.location.range ? [`${path}:${symbol.location.range.start.line + 1}: ${symbol.name} (${vscode.SymbolKind[symbol.kind]})`] : [];
+        }).slice(0, 80).join("\n") || "No matching symbols from the workspace language providers.";
+      }
+      case "diagnostics": {
+        const uri = typeof args.path === "string" ? uriFor(folder, args.path) : undefined;
+        const entries = uri ? [[uri, vscode.languages.getDiagnostics(uri)] as const] : vscode.languages.getDiagnostics();
+        return entries.flatMap(([file, problems]) => {
+          const path = relativePath(folder, file);
+          return path ? problems.map(problem => `${path}:${problem.range.start.line + 1}: ${vscode.DiagnosticSeverity[problem.severity]}: ${problem.message}`) : [];
+        }).slice(0, 80).join("\n") || "No diagnostics reported for this scope.";
+      }
+      case "replace_text": return this.edit(folder, args, false);
+      case "create_file": return this.edit(folder, args, true);
+      case "run_terminal": {
+        const command = required(args, "command");
+        const approval = await vscode.window.showWarningMessage("Run a Prophet terminal command?", {
+          modal: true, detail: `${folder.name}\n\n${command}`,
+        }, "Run");
+        if (approval !== "Run") throw new Error("The user declined the terminal command.");
+        return runTerminal(folder, command, this.signal);
+      }
+      case "ask_user": {
+        const question = required(args, "question");
+        const answer = await this.withToken(token => vscode.window.showInputBox({ title: "Prophet", prompt: question, ignoreFocusOut: true }, token));
+        return answer ?? "The user dismissed the question.";
+      }
+      case "update_plan": {
+        if (!Array.isArray(args.steps) || !args.steps.length || args.steps.length > 12) throw new Error("Provide a plan with one to twelve steps.");
+        const steps = args.steps.map(value => {
+          const { title, status } = asObject(value);
+          if (typeof title !== "string" || !title.trim() || !["pending", "in_progress", "complete"].includes(String(status))) throw new Error("Every plan step needs a title and a valid status.");
+          return { marker: status === "complete" ? "✓" : status === "in_progress" ? "→" : "○", title };
+        });
+        return {
+          text: steps.map(({ marker, title }) => `${marker} ${title.slice(0, 200)}`).join("\n"),
+          output: steps.map(({ marker, title }) => `${marker} ${title}`).join("\n"),
+        };
+      }
+      default: throw new Error("Unknown tool.");
+    }
+  }
+}

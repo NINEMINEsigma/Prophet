@@ -4,7 +4,6 @@ import * as vscode from "vscode";
 import { asObject } from "../models";
 import type { ToolCall, ToolDefinition } from "../provider-tools";
 import type { ChangeReview } from "../review";
-import type { AgentMode } from "./prompt";
 import type { ToolExecution } from "./run";
 import { runTerminal } from "./terminal";
 
@@ -21,15 +20,12 @@ function definition(name: string, description: string, properties: Record<string
   } } };
 }
 
-const readTools = [
+export const workspaceToolDefinitions: readonly ToolDefinition[] = [
   definition("list_files", "Find paths in the workspace. Start with a directory or a file glob to orient yourself.", { directory: pathProperty, glob: flag }),
   definition("search_text", "Search files for a literal string. Returns paths, line numbers and matching lines. Narrow the glob for large projects.", { query: string, glob: flag }, ["query"]),
   definition("read_file", "Read numbered lines from a UTF-8 text file, including unsaved changes in an open editor.", { path: pathProperty, start_line: integer, end_line: integer }, ["path"]),
   definition("workspace_symbols", "Find definitions using VS Code language providers. Returns workspace paths and line numbers.", { query: string }, ["query"]),
   definition("diagnostics", "Read VS Code Problems for a workspace file or folder. Returns severity, message and line number.", { path: pathProperty }),
-];
-
-const actionTools = [
   definition("replace_text", "Replace one exact, unique excerpt in a workspace file using the editor. Read it first and include enough context to identify the match.",
     { path: pathProperty, old_text: string, new_text: string }, ["path", "old_text", "new_text"]),
   definition("create_file", "Create a new file in the workspace without overwriting an existing file.", { path: pathProperty, content: string }, ["path", "content"]),
@@ -37,13 +33,8 @@ const actionTools = [
   definition("update_plan", "Show or update the user's working plan for a task with several steps.", { steps: { type: "array", maxItems: 12, items: {
     type: "object", required: ["title", "status"], additionalProperties: false, properties: { title: string, status: { type: "string", enum: ["pending", "in_progress", "complete"] } },
   } } }, ["steps"]),
+  definition("ask_user", "Ask one concise question when a meaningful decision or essential information is missing.", { question: string }, ["question"]),
 ];
-
-const questionTool = definition("ask_user", "Ask one concise question when a meaningful decision or essential information is missing.", { question: string }, ["question"]);
-
-export function workspaceToolDefinitions(mode: AgentMode): readonly ToolDefinition[] {
-  return mode === "agent" ? [...readTools, ...actionTools, questionTool] : [...readTools, questionTool];
-}
 
 function required(args: Record<string, unknown>, key: string, allowEmpty = false) {
   const value = args[key];
@@ -106,12 +97,10 @@ async function fileText(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
 }
 
 export class WorkspaceTools {
-  readonly definitions: readonly ToolDefinition[];
+  readonly definitions = workspaceToolDefinitions;
 
-  constructor(private readonly active: vscode.WorkspaceFolder, mode: AgentMode, private readonly signal: AbortSignal,
-    private readonly review: ChangeReview) {
-    this.definitions = workspaceToolDefinitions(mode);
-  }
+  constructor(private readonly active: vscode.WorkspaceFolder, private readonly signal: AbortSignal,
+    private readonly review: ChangeReview) {}
 
   private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
     const source = new vscode.CancellationTokenSource();
@@ -218,7 +207,6 @@ export class WorkspaceTools {
     try {
       this.signal.throwIfAborted();
       if (!vscode.workspace.isTrusted) throw new Error("Workspace tools require a trusted workspace.");
-      if (!this.definitions.some(tool => tool.name === call.name)) throw new Error("This tool is unavailable in the current mode.");
       const value: unknown = JSON.parse(call.arguments || "{}");
       const args = asObject(value);
       if (args !== value) throw new Error("Tool arguments must be a JSON object.");

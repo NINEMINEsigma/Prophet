@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
-import { activeFolder, agentPrompt, editorContext, type AgentMode } from "./agent/prompt";
+import { activeFolder, agentPrompt, editorContext } from "./agent/prompt";
 import { runAgent, type AgentTrace } from "./agent/run";
 import { inFolder, uriFor, workspaceToolDefinitions, WorkspaceTools } from "./agent/tools";
 import { previewContext, requireContext, type ContextUsage } from "./context";
@@ -23,7 +23,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private active?: AbortController;
   private attachment?: Attachment;
   private edit?: { target: TurnTarget; attachment?: Attachment };
-  private mode: AgentMode;
   private activeTurn?: string;
   private activeContext?: ContextUsage;
   private contextVersion = 0;
@@ -37,8 +36,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     private readonly review: ChangeReview) {
     const root = vscode.workspace.workspaceFile ?? vscode.workspace.workspaceFolders?.[0]?.uri;
     this.workspace = root?.toString() ?? "no-workspace";
-    const mode = context.workspaceState.get<string>("prophet.mode");
-    this.mode = mode === "ask" || mode === "chat" ? mode : "agent";
     const previous = context.workspaceState.get<string>("prophet.conversation");
     this.conversation = store.conversations(this.workspace).find(item => item.id === previous)?.id ?? randomUUID();
   }
@@ -136,7 +133,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
             </div>
             <textarea id="question" rows="1" aria-label="Message" placeholder="Ask about your code…"></textarea>
             <div class="composer-toolbar">
-              <button type="button" id="mode" class="subtle" hidden>Agent</button>
               <div id="model-picker" class="model-picker">
                 <button type="button" id="model" aria-label="Chat model" aria-haspopup="listbox"
                   aria-controls="model-options" aria-expanded="false" disabled>
@@ -158,7 +154,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
               <button type="button" id="stop" class="icon primary-action" title="Stop response" aria-label="Stop response" hidden>
                 ${icon('<rect x="5" y="5" width="6" height="6" rx="1" fill="currentColor"/>')}
               </button>
-              <button type="submit" id="send" class="icon primary-action" title="Send message (Ctrl/⌘+Enter)" aria-label="Send message">
+              <button type="submit" id="send" class="icon primary-action" title="Send message (Enter)" aria-label="Send message">
                 ${icon('<path d="M8 12.5v-9m-3.5 3.5L8 3.5 11.5 7"/>')}
               </button>
             </div>
@@ -198,7 +194,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       conversation: this.conversation, title: current?.title, busy: this.busy, accepted, hasHistory: conversations.length > 0,
       attachment: this.attachment?.label, activeTurn: this.activeTurn, contextUsage: this.activeContext, draft,
       editing: this.edit?.target.id,
-      mode: vscode.workspace.isTrusted && vscode.workspace.workspaceFolders?.length ? this.mode : undefined,
       hasEarlier: current ? this.store.turnCount(current.id) > this.limit : false,
       turns: current ? this.store.turns(current.id, this.limit) : [],
     });
@@ -272,12 +267,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       case "options": await this.options(); break;
       case "attach": await this.attachSelection(); break;
       case "detach": this.attachment = undefined; this.refresh(); break;
-      case "mode": {
-        this.mode = this.mode === "agent" ? "ask" : this.mode === "ask" ? "chat" : "agent";
-        this.refresh();
-        await this.context.workspaceState.update("prophet.mode", this.mode);
-        break;
-      }
       case "edit": case "rewind": {
         if (this.edit || message.conversation !== this.conversation || typeof message.id !== "string" || typeof message.head !== "string") break;
         const target = { id: message.id, head: message.head };
@@ -438,9 +427,9 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   private async requestPrompts(question: string, attachment: Attachment | undefined, folder: vscode.WorkspaceFolder | undefined,
-    mode: AgentMode, useTools: boolean) {
+    useTools: boolean) {
     const customPrompt = await this.systemPrompt(folder);
-    const system = [agentPrompt(mode, useTools), customPrompt].filter(Boolean).join("\n\n");
+    const system = [agentPrompt(useTools), customPrompt].filter(Boolean).join("\n\n");
     const review = useTools && folder ? this.review.activeSelection() : undefined;
     const metadata = useTools && folder ? editorContext(folder, review ? review.range.active.line + 1 : undefined) : undefined;
     const input = promptText(question, attachment) + (metadata ? `\n\nIDE context metadata:\n${metadata}` : "");
@@ -453,13 +442,13 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const version = ++this.contextVersion;
     const view = this.view;
     const folder = activeFolder();
-    const { mode, attachment, conversation, edit } = this;
-    const useTools = Boolean(folder && mode !== "chat" && vscode.workspace.isTrusted);
+    const { attachment, conversation, edit } = this;
+    const useTools = Boolean(folder && vscode.workspace.isTrusted);
     try {
-      const { system, input } = await this.requestPrompts(question, attachment, folder, mode, useTools);
+      const { system, input } = await this.requestPrompts(question, attachment, folder, useTools);
       if (this.contextVersion !== version || this.view !== view || this.disposed) return;
       const history = this.store.history(conversation, useTools, edit?.target.id);
-      const tools = useTools ? workspaceToolDefinitions(mode) : undefined;
+      const tools = useTools ? workspaceToolDefinitions : undefined;
       const usage = previewContext(history, { role: "user", content: input }, system, model.contextWindow, tools);
       this.post({ type: "context", request, usage });
     } catch {
@@ -475,7 +464,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const attachment = this.attachment;
     const edit = this.edit?.target;
     const folder = activeFolder();
-    const mode = this.mode;
     const conversation = this.conversation;
     const abort = new AbortController();
     this.active = abort;
@@ -510,10 +498,10 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           modal: true, detail: "The reply and all later messages will be replaced by the new conversation from this point.",
         }, action) !== action) return;
       }
-      const tools = folder && mode !== "chat" && vscode.workspace.isTrusted
-        ? new WorkspaceTools(folder, mode, abort.signal, this.review) : undefined;
+      const tools = folder && vscode.workspace.isTrusted
+        ? new WorkspaceTools(folder, abort.signal, this.review) : undefined;
       const [{ system, input }, secret] = await Promise.all([
-        this.requestPrompts(question, attachment, folder, mode, Boolean(tools)), this.models.secret(model),
+        this.requestPrompts(question, attachment, folder, Boolean(tools)), this.models.secret(model),
       ]);
       abort.signal.throwIfAborted();
       const agent: AgentTrace = { input, messages: [], activity: [] };

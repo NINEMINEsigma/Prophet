@@ -1,17 +1,15 @@
 import * as vscode from "vscode";
 import { activeReviewUri } from "../review-editor";
 
-export type AgentMode = "agent" | "ask" | "chat";
-
 export function activeFolder() {
   const uri = activeReviewUri() ?? vscode.window.activeTextEditor?.document.uri;
   return (uri && vscode.workspace.getWorkspaceFolder(uri)) ?? vscode.workspace.workspaceFolders?.[0];
 }
 
-export function agentPrompt(mode: AgentMode, toolsAvailable: boolean) {
-  const permissions = !toolsAvailable ? "This request has no workspace tools. Be explicit when you cannot inspect local files."
-    : mode === "ask" ? "Ask mode is read-only. Use workspace tools to answer questions, investigate and explain."
-    : "In Agent mode, carry out requested changes with the editor tools, keep the change focused, and validate it with diagnostics or relevant terminal commands. Use a plan for tasks with several dependent steps. Ask the user only when an important decision cannot be inferred.";
+export function agentPrompt(toolsAvailable: boolean) {
+  const permissions = toolsAvailable
+    ? "Carry out requested changes with the editor tools, keep the change focused, and validate it with diagnostics or relevant terminal commands. Use a plan for tasks with several dependent steps. Ask the user only when an important decision cannot be inferred."
+    : "This request has no workspace tools. Be explicit when you cannot inspect local files.";
   return [
     "You are Prophet, a coding assistant working inside the user's VS Code IDE. Answer in the user's language.",
     permissions,

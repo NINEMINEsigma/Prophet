@@ -510,8 +510,6 @@ main {
   font-size: .9em;
 }
 
-#mode { flex: none; color: var(--accent); background: var(--hover); border-color: var(--card-outline); }
-#mode:hover:enabled { border-color: var(--accent); }
 
 .model-picker {
   position: relative;

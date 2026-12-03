@@ -705,15 +705,10 @@
     get("earlier").disabled = state.busy;
     attachment.hidden = !state.attachment;
     attachment.querySelector("span").textContent = state.attachment ?? "";
-    const mode = get("mode");
-    mode.hidden = !state.mode;
-    mode.textContent = { ask: "Ask", chat: "Chat", agent: "Agent" }[state.mode];
-    mode.title = { ask: "Read-only Ask · switch to Chat", chat: "Chat without tools · switch to Agent", agent: "Agent · switch to read-only Ask" }[state.mode] ?? "";
-    mode.setAttribute("aria-label", mode.title);
     get("editing").hidden = !state.editing;
-    get("send").title = state.editing ? "Resend edited message (Ctrl/⌘+Enter)" : "Send message (Ctrl/⌘+Enter)";
+    get("send").title = state.editing ? "Resend edited message (Enter)" : "Send message (Enter)";
     get("send").setAttribute("aria-label", state.editing ? "Resend edited message" : "Send message");
-    for (const id of ["history", "new", "options", "attach", "detach", "mode", "cancel-edit"]) get(id).disabled = state.busy;
+    for (const id of ["history", "new", "options", "attach", "detach", "cancel-edit"]) get(id).disabled = state.busy;
     get("options").disabled ||= !state.title;
     get("history").disabled ||= !state.hasHistory;
     model.disabled = !configured || state.busy;
@@ -779,12 +774,12 @@
     }
   });
   question.addEventListener("keydown", event => {
-    if (!event.isComposing && event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      submit();
-    }
+    // Chromium can report an IME confirmation as Enter even after composition ends.
+    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat) submit();
   });
-  for (const id of ["configure", "history", "new", "options", "attach", "detach", "stop", "earlier", "cancel-edit", "mode"]) {
+  for (const id of ["configure", "history", "new", "options", "attach", "detach", "stop", "earlier", "cancel-edit"]) {
     get(id).addEventListener("click", () => { notice.textContent = ""; send(id); });
   }
   get("setup").addEventListener("click", () => send("setup"));

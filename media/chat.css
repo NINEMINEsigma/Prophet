@@ -340,6 +340,60 @@ main {
 .selection[open] summary::before, .tool[open] summary::before { transform: translateY(-2px) rotate(45deg); }
 .selection summary:hover, .tool summary:hover { background: var(--hover); color: var(--foreground); }
 .selection .code { margin-top: 4px; border-radius: 5px; background: var(--code-surface); }
+.reply-timeline > * + * { margin-block-start: 8px; }
+.reasoning {
+  min-width: 0;
+  margin-block-end: 8px;
+  border: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--outline) 55%, transparent));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 4%, var(--background));
+}
+.reasoning > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 29px;
+  padding: 4px 11px;
+  list-style: none;
+  border-radius: inherit;
+  color: var(--muted);
+  font-size: .9em;
+  font-weight: 550;
+  cursor: pointer;
+}
+.reasoning > summary::-webkit-details-marker { display: none; }
+.reasoning > summary::before {
+  content: "";
+  width: 15px;
+  height: 11px;
+  flex: none;
+  border: 1px solid currentColor;
+  border-radius: 5px 5px 5px 1px;
+  color: var(--accent);
+  background: radial-gradient(circle, currentColor 1px, transparent 1.2px) center / 4px 100% repeat-x;
+}
+.reasoning > summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin-inline-start: auto;
+  border-inline-end: 1.5px solid currentColor;
+  border-block-end: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.reasoning[open] > summary::after { transform: translateY(-2px) rotate(45deg); }
+.reasoning > summary:hover { color: var(--foreground); background: var(--hover); }
+.reasoning > summary:focus-visible { outline-offset: -2px; }
+.reasoning-text {
+  margin-inline: 11px;
+  padding-block: 8px 11px;
+  border-block-start: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--outline) 50%, transparent));
+  color: var(--foreground);
+  font-size: .95em;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .tool-list { margin: 2px 0 8px; border: 1px solid var(--outline); border-radius: 7px; overflow: hidden; }
 .tool + .tool { border-top: 1px solid var(--outline); }
 .tool summary { width: 100%; color: var(--muted); padding: 4px 8px; font-size: .88em; }

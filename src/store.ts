@@ -39,6 +39,7 @@ export interface Turn {
   question: string;
   attachment?: Attachment;
   activity?: ToolActivity[];
+  timeline?: AgentTrace["timeline"];
   answer: string;
   modelLabel: string;
   status: "running" | "complete" | "cancelled" | "failed" | "interrupted";
@@ -193,12 +194,15 @@ export class Store {
         SELECT id, question, attachment, agent, answer, modelLabel, status, error, sequence
         FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT ?
       ) AS recent ORDER BY sequence
-    `).all(conversation, limit).map(({ agent, hasCalls, ...row }) => ({
-      ...(row as unknown as Turn),
-      attachment: decodeAttachment(row.attachment), activity: turnActivity(decodeAgent(agent)),
-      error: row.error === null ? undefined : String(row.error),
-      ...(hasCalls ? { hasCalls: true } : {}),
-    }));
+    `).all(conversation, limit).map(({ agent, hasCalls, ...row }) => {
+      const trace = decodeAgent(agent);
+      return {
+        ...(row as unknown as Turn),
+        attachment: decodeAttachment(row.attachment), activity: turnActivity(trace), timeline: replyTimeline(trace, String(row.answer)),
+        error: row.error === null ? undefined : String(row.error),
+        ...(hasCalls ? { hasCalls: true } : {}),
+      };
+    });
   }
 
   referencedChats(conversation: string, before?: string): string[] {
@@ -410,6 +414,27 @@ function failedTurnReply(answer: string, agent?: AgentTrace) {
     edits.size && `Recorded workspace edits:\n${[...edits].join("\n")}`,
     plan && `Last recorded plan:\n${plan}`,
   ].filter(Boolean).join("\n\n");
+}
+
+function replyTimeline(trace: AgentTrace | undefined, answer: string): AgentTrace["timeline"] {
+  if (!trace || trace.timeline) return trace?.timeline;
+  // Reconstruct older turns only when every displayed tool and answer fragment matches.
+  const parts: NonNullable<AgentTrace["timeline"]> = [];
+  let toolIndex = 0;
+  const texts: string[] = [];
+  for (const message of trace.messages) {
+    if (message.role !== "assistant") continue;
+    if (message.content) {
+      parts.push({ kind: "text", text: message.content });
+      texts.push(message.content);
+    }
+    for (const call of message.calls ?? []) {
+      const tool = trace.activity[toolIndex];
+      if (tool?.name !== call.name || (tool.request && tool.request.id !== call.id)) return undefined;
+      parts.push({ kind: "tool", index: toolIndex++ });
+    }
+  }
+  return toolIndex === trace.activity.length && texts.join("\n\n") === answer ? parts : undefined;
 }
 
 function turnActivity(trace: AgentTrace | undefined) {

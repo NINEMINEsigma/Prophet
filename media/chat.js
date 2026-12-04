@@ -868,19 +868,37 @@
     return { node, update };
   }
 
-  function renderActivity(list, activity = [], running) {
-    const { node, cards } = list;
-    node.hidden = activity.length === 0;
-    activity.forEach((tool, index) => {
-      let card = cards[index];
-      if (!card) {
-        card = createToolCard(tool.name === "update_plan" && index === activity.length - 1);
-        cards.push(card);
-        node.append(card.node);
+  function renderTimeline(list, timeline, activity, running) {
+    timeline.forEach((part, index) => {
+      let entry = list.entries[index];
+      if (!entry || entry.kind !== part.kind) {
+        for (const old of list.entries.splice(index)) old.node.remove();
+        if (part.kind === "tool") {
+          const tool = activity[part.index];
+          if (!tool) return;
+          const card = createToolCard(tool.name === "update_plan" && part.index === activity.length - 1);
+          const node = element("div", "tool-list");
+          node.append(card.node);
+          entry = { kind: part.kind, node, card };
+        } else if (part.kind === "reasoning") {
+          const node = element("details", "reasoning");
+          const body = element("div", "reasoning-text");
+          node.append(element("summary", "", "Reasoning"), body);
+          entry = { kind: part.kind, node, body };
+        } else {
+          entry = { kind: part.kind, node: element("div", "answer") };
+        }
+        list.entries.push(entry);
+        list.node.append(entry.node);
       }
-      card.update(tool, running);
+      if (part.kind === "tool") entry.card.update(activity[part.index], running);
+      else if (entry.text !== part.text) {
+        if (part.kind === "reasoning") entry.body.textContent = part.text;
+        else formatAnswer(entry.node, part.text);
+        entry.text = part.text;
+      }
     });
-    for (const card of cards.splice(activity.length)) card.node.remove();
+    for (const old of list.entries.splice(timeline.length)) old.node.remove();
   }
 
   function renderImages(container, images, editable = false) {
@@ -969,16 +987,16 @@
         copy.addEventListener("click", () => send("copy", { id: turn.id }));
         meta.append(copy);
       }
-      const answer = element("div", "answer");
-      let activity = toolLists.get(turn.id);
-      if (!activity) {
-        activity = { node: element("div", "tool-list"), cards: [] };
-        toolLists.set(turn.id, activity);
+      let list = toolLists.get(turn.id);
+      if (!list) {
+        list = { node: element("div", "reply-timeline"), entries: [] };
+        toolLists.set(turn.id, list);
       }
-      renderActivity(activity, turn.activity, running);
-      formatAnswer(answer, turn.answer);
-      if (running) liveAnswers.set(turn.id, { answer, statusLabel, activity });
-      reply.append(meta, activity.node, answer);
+      const activity = turn.activity ?? [];
+      const timeline = turn.timeline ?? [...activity.map((_, index) => ({ kind: "tool", index })), { kind: "text", text: turn.answer }];
+      renderTimeline(list, timeline, activity, running);
+      if (running) liveAnswers.set(turn.id, { list, statusLabel, activity });
+      reply.append(meta, list.node);
       if (turn.error) reply.append(element("p", turn.status === "complete" ? "status" : "error", turn.error));
       card.append(prompt, reply);
       cards.push(card);
@@ -1153,18 +1171,14 @@
     if (data.type === "context" && (state?.busy
       ? data.turn && data.turn === state.activeTurn
       : data.request === contextRequest)) renderContext(data.usage);
-    if (data.type === "text" && liveAnswers.has(data.turn)) {
+    if ((data.type === "text" || data.type === "activity") && liveAnswers.has(data.turn)) {
       const scroll = followScroll();
-      const { answer, statusLabel } = liveAnswers.get(data.turn);
-      statusLabel.textContent = "Streaming…";
-      formatAnswer(answer, data.answer);
-      scroll();
-    }
-    if (data.type === "activity" && liveAnswers.has(data.turn)) {
-      const scroll = followScroll();
-      const { activity, statusLabel } = liveAnswers.get(data.turn);
-      statusLabel.textContent = data.activity.at(-1)?.status === "running" ? "Using tools…" : "Waiting for model…";
-      renderActivity(activity, data.activity, true);
+      const live = liveAnswers.get(data.turn);
+      if (data.activity) live.activity = data.activity;
+      live.statusLabel.textContent = data.type === "activity"
+        ? (live.activity.some(tool => tool.status === "running") ? "Using tools…" : "Waiting for model…")
+        : (data.timeline.at(-1)?.kind === "reasoning" ? "Reasoning…" : "Streaming…");
+      renderTimeline(live.list, data.timeline, live.activity, true);
       scroll();
     }
     if (data.type === "notice") {

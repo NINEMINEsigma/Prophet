@@ -20,6 +20,10 @@ Use Node.js 22.16+ with npm and desktop VS Code 1.109+.
 
 Match the surrounding code. Use two-space indentation, double quotes, and semicolons in TypeScript and JavaScript. Use kebab-case for multiword filenames, `camelCase` for functions and variables, and `PascalCase` for types and classes. `npm run build` enforces strict TypeScript checking.
 
+## UI Styling
+
+Never ship browser-default or operating-system-native styling in Prophet-owned UI. Give every control an explicit appearance using the surrounding Prophet components and VS Code theme tokens. Keep semantic HTML and keyboard behavior, and style disclosure markers, hover, focus-visible, expanded, selected, and disabled states wherever applicable. Support light, dark, and high-contrast themes.
+
 ## Model Tool Prompts
 
 When adding or changing a model-callable tool, update its implementation, schema, and editable workspace prompt in the same change. This also applies to tools enabled only in certain contexts, such as `read_conversation`.

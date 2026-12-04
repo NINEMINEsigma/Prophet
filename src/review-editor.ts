@@ -13,6 +13,7 @@ type Session = {
   busy: boolean;
   sent?: { version: number; revision?: number };
   selection?: { version: number; range: vscode.Selection };
+  viewport?: { version: number; text: string; truncated: boolean };
 };
 
 export function activeReviewUri() {
@@ -80,6 +81,16 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
     if (!session || session.selection?.version !== session.document.version) return;
     const { range } = session.selection;
     return { range, text: session.document.getText(range) };
+  }
+
+  activeViewport() {
+    const uri = activeReviewUri();
+    const group = vscode.window.tabGroups.activeTabGroup;
+    const session = uri && Array.from(this.sessions).find(item => item.panel.visible && item.panel.viewColumn === group.viewColumn
+      && item.document.uri.toString() === uri.toString());
+    if (!session?.viewport || session.viewport.version !== session.document.version) return;
+    const cursorLine = session.selection?.version === session.document.version ? session.selection.range.active.line + 1 : undefined;
+    return { text: session.viewport.text, truncated: session.viewport.truncated, cursorLine };
   }
 
   resolveCustomTextEditor(document: vscode.TextDocument, panel: vscode.WebviewPanel) {
@@ -177,6 +188,8 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
     if (message.type === "open-text-editor") {
       const selection = session.selection?.version === document.version ? session.selection.range : undefined;
       await vscode.commands.executeCommand("vscode.openWith", uri, "default", { selection });
+    } else if (message.type === "viewport" && message.version === document.version && typeof message.text === "string") {
+      session.viewport = { version: document.version, text: message.text.slice(0, 8000), truncated: message.truncated === true || message.text.length > 8000 };
     } else if (message.type === "selection" && message.version === document.version) {
       const anchor = position(document, message.anchor);
       const head = position(document, message.head);

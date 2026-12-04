@@ -28,6 +28,8 @@ let deferred;
 let followUp;
 let draft;
 let lastSelection;
+let viewportFrame;
+let lastViewport;
 let revealedChange;
 let request = 0;
 
@@ -132,6 +134,7 @@ function postSelection() {
 }
 
 function editorUpdated(update) {
+  scheduleViewport();
   if (update.docChanged && !update.transactions.some(transaction => transaction.annotation(remote))) {
     queued = queued ? queued.compose(update.changes) : update.changes;
     flush();
@@ -140,6 +143,29 @@ function editorUpdated(update) {
     revealedChange = undefined;
     postSelection();
   }
+}
+
+function scheduleViewport() {
+  if (viewportFrame) return;
+  viewportFrame = requestAnimationFrame(() => {
+    viewportFrame = undefined;
+    if (!view || !current || inFlight || queued) return;
+    const bounds = view.scrollDOM.getBoundingClientRect();
+    let text = "";
+    let truncated = false;
+    for (const line of view.contentDOM.querySelectorAll(".cm-line, .removed-line")) {
+      const rect = line.getBoundingClientRect();
+      if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) continue;
+      const value = (text ? "\n" : "") + (line.textContent ?? "");
+      const remaining = 8000 - text.length;
+      text += value.slice(0, remaining);
+      if (value.length > remaining) { truncated = true; break; }
+    }
+    const snapshot = { version: current.version, text, truncated };
+    const signature = JSON.stringify(snapshot);
+    if (signature !== lastViewport) send("viewport", snapshot);
+    lastViewport = signature;
+  });
 }
 
 function replaceDocument(oldText, newText) {
@@ -174,6 +200,7 @@ function showState(data, keepQueue = false) {
       EditorView.cspNonce.of(document.querySelector("meta[name=prophet-style-nonce]").content),
       EditorView.contentAttributes.of({ "aria-label": "File contents", spellcheck: "false" }),
     ] }) });
+    view.scrollDOM.addEventListener("scroll", scheduleViewport, { passive: true });
   }
   const effects = [draw.of(highlights)];
   if (prior && (prior.languageId !== data.languageId || prior.tabSize !== data.tabSize || prior.writable !== data.writable)) {

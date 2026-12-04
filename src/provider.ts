@@ -19,6 +19,7 @@ export interface Generation {
   readonly idleTimeoutMs?: number;
   readonly sessionId?: string;
   readonly onText?: (delta: string) => void;
+  readonly onReasoning?: (delta: string) => void;
   readonly onBufferedResponse?: () => void;
   readonly onUsage?: (usage: Usage) => void;
   readonly tools?: readonly ToolDefinition[];
@@ -303,11 +304,24 @@ async function generateResponse(
     }
   };
 
+  const streamedSummaries = new Set<string>();
+  const reasoning = (value: unknown) => {
+    if (typeof value === "string" && value) options.onReasoning?.(value);
+  };
   const finishResponses = (response: Record<string, unknown>, incomplete: boolean) => {
     if (recording && objects(response.output).some(item => item.type === "function_call" || item.type === "reasoning")) {
       recording.validResponse();
     }
-    if (!result) append(responseText(response));
+    const needsText = !result;
+    objects(response.output).forEach((item, i) => {
+      if (item.type === "reasoning") {
+        objects(item.summary).forEach((part, j) => {
+          if (!streamedSummaries.has(i + "/" + j)) reasoning(part.text);
+        });
+      } else if (needsText) {
+        for (const part of objects(item.content)) append(text(part.text) || text(part.refusal));
+      }
+    });
     record(response.usage);
     recording?.finishReason(asObject(response.incomplete_details).reason ?? response.status ?? (incomplete ? "incomplete" : "completed"));
     if (incomplete) {
@@ -331,6 +345,8 @@ async function generateResponse(
       case "openai-chat": {
         const choice = objects(data.choices)[0];
         recording?.finishReason(choice?.finish_reason);
+        const delta = asObject(choice?.delta);
+        reasoning(delta.reasoning_content || delta.reasoning);
         append(text(asObject(choice?.delta).content) || text(asObject(choice?.delta).refusal));
         if (choice?.finish_reason === "length") stopReason = "length";
         if (choice?.finish_reason === "content_filter") stopReason = "incomplete";
@@ -352,12 +368,19 @@ async function generateResponse(
         break;
       }
       case "openai-responses":
+        if (kind === "response.reasoning_summary_text.delta" || kind === "response.reasoning_summary_text.done") {
+          const key = (data.output_index ?? 0) + "/" + (data.summary_index ?? 0);
+          if (kind.endsWith(".delta") || !streamedSummaries.has(key)) reasoning(data.delta ?? data.text);
+          streamedSummaries.add(key);
+        }
         if (kind === "response.output_text.delta" || kind === "response.refusal.delta") append(text(data.delta));
         if (kind === "response.completed" || kind === "response.incomplete") {
           finishResponses(asObject(data.response), kind === "response.incomplete");
         }
         break;
       case "anthropic":
+        if (kind === "content_block_start" && asObject(data.content_block).type === "thinking") reasoning(asObject(data.content_block).thinking);
+        if (kind === "content_block_delta" && asObject(data.delta).type === "thinking_delta") reasoning(asObject(data.delta).thinking);
         if (kind === "message_start") record(asObject(data.message).usage);
         if (kind === "content_block_start" && asObject(data.content_block).type === "text") {
           append(text(asObject(data.content_block).text));
@@ -440,6 +463,7 @@ async function generateResponse(
             const message = asObject(choice?.message);
             recording?.finishReason(choice?.finish_reason);
             if (objects(message.tool_calls).length) recording?.validResponse();
+            reasoning(message.reasoning_content || message.reasoning);
             append(text(message.content) || text(message.refusal));
             if (choice?.finish_reason === "length") stopReason = "length";
             if (choice?.finish_reason === "content_filter") stopReason = "incomplete";
@@ -451,7 +475,10 @@ async function generateResponse(
           case "anthropic":
             recording?.finishReason(data.stop_reason);
             if (objects(data.content).length) recording?.validResponse();
-            append(objects(data.content).filter(item => item.type === "text").map(item => text(item.text)).join(""));
+            for (const item of objects(data.content)) {
+              if (item.type === "thinking") reasoning(item.thinking);
+              if (item.type === "text") append(text(item.text));
+            }
             if (data.stop_reason === "max_tokens") stopReason = "length";
             break;
         }
@@ -487,9 +514,4 @@ async function generateResponse(
   }
 }
 
-function responseText(response: Record<string, unknown>): string {
-  return objects(response.output)
-    .flatMap(item => objects(item.content))
-    .map(part => text(part.text) || text(part.refusal))
-    .join("");
-}
+

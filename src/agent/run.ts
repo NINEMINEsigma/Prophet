@@ -18,7 +18,9 @@ type ToolEdit = { startLine: number; before: string[]; after: string[] };
 
 export type ToolExecution = { text: string; output?: string; error?: true; interrupted?: true; edit?: ToolEdit };
 
-export type AgentTrace = { input: string; messages: Message[]; activity: ToolActivity[]; memoryFolder?: string };
+export type ReplyPart = { kind: "text" | "reasoning"; text: string } | { kind: "tool"; index: number };
+
+export type AgentTrace = { timeline?: ReplyPart[]; input: string; messages: Message[]; activity: ToolActivity[]; memoryFolder?: string };
 
 type Tools = {
   readonly definitions: readonly ToolDefinition[];

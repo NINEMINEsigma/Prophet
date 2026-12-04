@@ -178,6 +178,10 @@ export class ChangeReview implements vscode.Disposable {
     return this.editor.activeSelection();
   }
 
+  activeViewport() {
+    return this.editor.activeViewport();
+  }
+
   async decidePending(targets: readonly PendingFileTarget[], undo: boolean) {
     if (!targets.length) return;
     const entries = targets.map(({ id, revision }) => {

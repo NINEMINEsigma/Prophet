@@ -4,6 +4,7 @@ import { activeFolder, agentPrompt, editorContext } from "./agent/prompt";
 import { runAgent, type AgentTrace } from "./agent/run";
 import { inFolder, uriFor, WorkspaceTools } from "./agent/tools";
 import { workspacePromptInstructions, type WorkspacePrompts } from "./agent/workspace-prompts";
+import { discoverWorkspaceSkills, workspaceSkillInstructions } from "./agent/workspace-skills";
 import { previewContext, requireContext, type ContextUsage } from "./context";
 import { asObject } from "./models";
 import { providerTimeouts, type ModelManager } from "./model-manager";
@@ -133,7 +134,20 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
                 ${icon('<path d="m4.5 4.5 7 7m0-7-7 7"/>')}
               </button>
             </div>
-            <textarea id="question" rows="1" aria-label="Message" placeholder="Ask about your code…"></textarea>
+            <div class="question-editor">
+              <div id="question-format" aria-hidden="true" hidden></div>
+              <textarea id="question" rows="1" aria-label="Message" placeholder="Ask about your code…"
+                aria-autocomplete="list" aria-controls="skill-options" aria-haspopup="listbox"></textarea>
+              <div id="skill-suggestions" hidden>
+                <div id="skill-status" role="status" hidden></div>
+                <div id="skill-options" role="listbox" aria-label="Workspace skills and actions">
+                  <div id="skill-matches" role="presentation" hidden></div>
+                  <button type="button" role="option" id="manage-skills" tabindex="-1" aria-selected="false">
+                    ${icon('<path d="M8 3v10M3 8h10"/>')}<span>Manage Skills</span>
+                  </button>
+                </div>
+              </div>
+            </div>
             <div class="composer-toolbar">
               <div id="model-picker" class="model-picker">
                 <button type="button" id="model" aria-label="Chat model" aria-haspopup="listbox"
@@ -231,6 +245,18 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     if (this.disposed) return;
     switch (message.type) {
       case "ready": this.refresh(); this.postPending(); return;
+      case "workspace-skills": {
+        const { request } = message;
+        if (typeof request !== "number" || !Number.isSafeInteger(request)) return;
+        const view = this.view;
+        const folder = activeFolder();
+        const catalog = folder && vscode.workspace.isTrusted ? await discoverWorkspaceSkills(folder) : undefined;
+        if (this.view === view) {
+          this.post({ type: "workspace-skills", request,
+            skills: catalog?.skills.map(({ name, description }) => ({ name, description })) ?? [] });
+        }
+        return;
+      }
       case "context": {
         if (!this.busy && typeof message.request === "number" && typeof message.question === "string") {
           await this.updateContext(message.request, message.question);
@@ -238,6 +264,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         return;
       }
       case "configure": this.settings.show(); return;
+      case "manage-skills": this.settings.show("skills"); return;
       case "setup": await vscode.commands.executeCommand("prophet.addModel"); return;
       case "stop": this.active?.abort(); return;
       case "review-file": if (typeof message.id === "string") await this.review.openPending(message.id); return;
@@ -436,13 +463,20 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
 
   private async requestPrompts(question: string, attachment: Attachment | undefined, folder?: vscode.WorkspaceFolder) {
     const workspace = folder && vscode.workspace.isTrusted ? folder : undefined;
-    const [prompts, customPrompt] = await Promise.all([workspace && this.prompts.get(workspace), this.systemPrompt(workspace)]);
-    const system = [prompts?.system ?? agentPrompt(false), prompts && workspacePromptInstructions, customPrompt]
+    const [prompts, catalog, customPrompt] = await Promise.all([
+      workspace && this.prompts.get(workspace),
+      workspace && discoverWorkspaceSkills(workspace),
+      this.systemPrompt(workspace),
+    ]);
+    const skills = catalog?.skills ?? [];
+    const skillPrompt = workspace && await workspaceSkillInstructions(workspace, skills, question);
+    const system = [prompts?.system ?? agentPrompt(false), prompts && workspacePromptInstructions, skillPrompt, customPrompt]
       .filter(Boolean).join("\n\n");
     const review = workspace ? this.review.activeSelection() : undefined;
     const metadata = workspace ? editorContext(workspace, review ? review.range.active.line + 1 : undefined) : undefined;
     const input = promptText(question, attachment) + (metadata ? `\n\nIDE context metadata:\n${metadata}` : "");
-    return { system, input, definitions: prompts?.tools };
+    const definitions = skills.length ? prompts?.tools : prompts?.tools.filter(tool => tool.name !== "load_skill");
+    return { system, input, definitions, skills };
   }
 
   private async updateContext(request: number, question: string) {
@@ -505,11 +539,11 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           modal: true, detail: "The reply and all later messages will be replaced by the new conversation from this point.",
         }, action) !== action) return;
       }
-      const [{ system, input, definitions }, secret] = await Promise.all([
+      const [{ system, input, definitions, skills }, secret] = await Promise.all([
         this.requestPrompts(question, attachment, folder), this.models.secret(model),
       ]);
       abort.signal.throwIfAborted();
-      const tools = folder && definitions ? new WorkspaceTools(folder, abort.signal, this.review, definitions) : undefined;
+      const tools = folder && definitions ? new WorkspaceTools(folder, abort.signal, this.review, definitions, skills) : undefined;
       const agent: AgentTrace = { input, messages: [], activity: [] };
       if (tools) trace = agent;
       requireContext([{ role: "user", content: input }], system, model.contextWindow, tools?.definitions);
@@ -523,6 +557,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       void this.context.workspaceState.update("prophet.conversation", conversation).then(undefined, error => this.notice(error));
       const result = await runAgent(model, secret, startedTurn.history, system, agent, tools, {
         ...providerTimeouts(), sessionId: conversation,
+        maxModelRequestsPerTurn: vscode.workspace.getConfiguration("prophet").get<number>("agent.maxModelRequestsPerTurn"),
         signal: abort.signal, callLog: this.models.callLog("chat", turn),
         onContext: usage => {
           this.activeContext = usage;

@@ -23,6 +23,12 @@ type Tools = {
   run(call: ToolCall): Promise<ToolExecution>;
 };
 
+export const defaultMaxModelRequestsPerTurn = 100;
+
+export function isModelRequestLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function addUsage(total: Usage, current: Usage): Usage {
   const merged = { ...total };
   for (const key of Object.keys(current) as (keyof Usage)[]) {
@@ -34,7 +40,8 @@ function addUsage(total: Usage, current: Usage): Usage {
 function toolTitle(call: ToolCall): string {
   try {
     const args = JSON.parse(call.arguments || "{}");
-    const value: unknown = args?.path ?? args?.query ?? args?.directory ?? args?.glob ?? args?.command ?? args?.question;
+    const value: unknown = args?.path ?? args?.query ?? args?.directory ?? args?.glob ?? args?.command ?? args?.question
+      ?? (call.name === "load_skill" ? args?.name : undefined);
     return typeof value === "string" ? value.slice(0, 220) : "";
   } catch { return ""; }
 }
@@ -42,17 +49,22 @@ function toolTitle(call: ToolCall): string {
 export async function runAgent(
   model: ModelDraft, secret: Credentials, history: readonly Message[], system: string, trace: AgentTrace,
   tools: Tools | undefined, options: Generation & {
+    readonly maxModelRequestsPerTurn?: number;
     readonly onActivity: () => void;
     readonly onOmitted: (turns: number) => void;
     readonly onContext?: (usage: ContextUsage) => void;
   },
 ) {
+  const limit = options.maxModelRequestsPerTurn ?? defaultMaxModelRequestsPerTurn;
+  if (!isModelRequestLimit(limit)) {
+    throw new Error("Set prophet.agent.maxModelRequestsPerTurn to a non-negative whole number.");
+  }
   const started = Date.now();
   const prompt = { role: "user", content: trace.input } as const;
   let usage: Usage = {};
   let text = "";
   let omitted = 0;
-  for (let round = 0; round < 24; round++) {
+  for (let round = 0; limit === 0 || round < limit; round++) {
     options.signal?.throwIfAborted();
     const elapsed = Date.now() - started;
     if (options.timeoutMs && elapsed >= options.timeoutMs) throw new Error("The agent reached its total request timeout.");
@@ -100,5 +112,5 @@ export async function runAgent(
       options.onActivity();
     }
   }
-  throw new Error("The agent reached its limit of 24 model requests in one turn.");
+  throw new Error(`The agent reached its limit of ${limit} model ${limit === 1 ? "request" : "requests"} in one turn. Change the limit in Prophet Settings → Agent.`);
 }

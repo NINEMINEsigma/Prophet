@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import * as vscode from "vscode";
 import { activeFolder } from "./agent/prompt";
+import { defaultMaxModelRequestsPerTurn, isModelRequestLimit } from "./agent/run";
+import { uriFor } from "./agent/tools";
+import { discoverWorkspaceSkills } from "./agent/workspace-skills";
 import type { ModelManager, ModelTestResult } from "./model-manager";
 import { asObject, modelDraft, protocols, type Model } from "./models";
 import type { Store } from "./store";
@@ -15,7 +18,7 @@ interface ModelOperation {
   readonly controller: AbortController;
 }
 
-type Page = "general" | "agent" | "models" | "calls" | "usage";
+type Page = "general" | "agent" | "skills" | "models" | "calls" | "usage";
 const settingsCommands = {
   refreshPrompts: "prophet.refreshWorkspacePrompts", revealData: "prophet.openData", backup: "prophet.backup",
 } as const;
@@ -104,6 +107,7 @@ export class SettingsPanel implements vscode.Disposable {
     void this.panel.webview.postMessage({
       type: "settings-state",
       values: {
+        "agent.maxModelRequestsPerTurn": config.get("agent.maxModelRequestsPerTurn", defaultMaxModelRequestsPerTurn),
         "inline.enabled": config.get("inline.enabled", false),
         "provider.requestTimeoutSeconds": config.get("provider.requestTimeoutSeconds", 3600),
         "provider.streamIdleTimeoutSeconds": config.get("provider.streamIdleTimeoutSeconds", 1800),
@@ -125,6 +129,9 @@ export class SettingsPanel implements vscode.Disposable {
 
   private async updateSetting(key: unknown, value: unknown) {
     switch (key) {
+      case "agent.maxModelRequestsPerTurn":
+        if (!isModelRequestLimit(value)) throw new Error("请输入 0 或正整数作为每轮模型请求上限。");
+        break;
       case "provider.detailedLogging":
         if (typeof value !== "boolean") throw new Error("请选择开启或关闭。");
         this.models.setDetailedLogging(value);
@@ -189,6 +196,21 @@ export class SettingsPanel implements vscode.Disposable {
           const command = settingsCommands[action as keyof typeof settingsCommands];
           if (action === "refreshPrompts") await vscode.commands.executeCommand(command, message.folder);
           else await vscode.commands.executeCommand(command);
+        }
+        return;
+      }
+      case "settings-skills":
+      case "settings-open-skill": {
+        const folder = vscode.workspace.workspaceFolders?.find(item => item.uri.toString() === message.folder);
+        const trusted = vscode.workspace.isTrusted;
+        const catalog = trusted && folder ? await discoverWorkspaceSkills(folder) : { skills: [], issues: [] };
+        if (panel !== this.panel) return;
+        if (type === "settings-skills") {
+          const folderPath = folder && (folder.uri.scheme === "file" ? folder.uri.fsPath : folder.uri.toString(true));
+          void panel.webview.postMessage({ type, request: message.request, folderPath, trusted, ...catalog });
+        } else if (folder) {
+          const skill = catalog.skills.find(item => item.path === message.path);
+          if (skill && vscode.workspace.isTrusted) await vscode.window.showTextDocument(uriFor(folder, skill.path));
         }
         return;
       }

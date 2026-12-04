@@ -216,16 +216,17 @@ export class Store {
 
   history(conversation: string, includeTools: boolean, before?: string): Message[] {
     return this.db.prepare(`
-      SELECT question, attachment, agent, answer FROM turns
-      WHERE conversation = ? AND status = 'complete'
+      SELECT question, attachment, agent, answer, status FROM turns
+      WHERE conversation = ? AND status IN ('complete', 'failed')
         AND (? IS NULL OR sequence < (SELECT sequence FROM turns WHERE conversation = ? AND id = ?))
       ORDER BY sequence
     `).all(conversation, before ?? null, conversation, before ?? null).flatMap<Message>(row => {
       const agent = includeTools ? decodeAgent(row.agent) : undefined;
-      return [
-        { role: "user", content: agent?.input ?? promptText(String(row.question), decodeAttachment(row.attachment)) },
-        ...(agent?.messages.length ? agent.messages : [{ role: "assistant" as const, content: String(row.answer) }]),
-      ];
+      const prompt = { role: "user", content: agent?.input ?? promptText(String(row.question), decodeAttachment(row.attachment)) } as const;
+      const answer = String(row.answer);
+      // A failed trace may end with an assistant tool call whose result was never saved.
+      if (row.status === "failed") return [prompt, { role: "assistant", content: failedTurnReply(answer, agent) }];
+      return [prompt, ...(agent?.messages.length ? agent.messages : [{ role: "assistant" as const, content: answer }])];
     });
   }
 
@@ -338,6 +339,19 @@ function decodeAttachment(value: unknown): Attachment | undefined {
 
 function decodeAgent(value: unknown): AgentTrace | undefined {
   return typeof value === "string" ? JSON.parse(value) as AgentTrace : undefined;
+}
+
+function failedTurnReply(answer: string, agent?: AgentTrace) {
+  const completed = agent?.activity.filter(tool => tool.status === "complete") ?? [];
+  const edits = new Set(completed.flatMap(tool =>
+    (tool.name === "create_file" || tool.name === "replace_text") && tool.output ? [tool.output] : []));
+  const plan = completed.findLast(tool => tool.name === "update_plan")?.output;
+  return [
+    answer,
+    "[The previous attempt ended before a final reply.]",
+    edits.size && `Recorded workspace edits:\n${[...edits].join("\n")}`,
+    plan && `Last recorded plan:\n${plan}`,
+  ].filter(Boolean).join("\n\n");
 }
 
 function turnActivity(trace: AgentTrace | undefined) {

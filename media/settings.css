@@ -95,6 +95,12 @@
 .settings-error { color: var(--vscode-errorForeground, var(--muted)); }
 .settings-empty { margin-top: 18px; }
 
+.skills-path { color: var(--muted); overflow-wrap: anywhere; }
+#skills-status { margin: 10px 0 14px; }
+#skills-issues { margin-top: 24px; }
+#skills-list strong, #skills-issues strong { overflow-wrap: anywhere; }
+#skills-folder { max-width: min(45vw, 250px); }
+
 .settings-table { margin-top: 14px; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
 .settings-table table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .settings-table th, .settings-table td { padding: 9px 12px; text-align: left; vertical-align: middle; }

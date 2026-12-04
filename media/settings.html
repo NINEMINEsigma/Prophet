@@ -18,6 +18,7 @@
       <nav aria-label="Prophet 设置">
         <button type="button" data-page="general" aria-current="page">常规</button>
         <button type="button" data-page="agent">Agent</button>
+        <button type="button" data-page="skills">Skills</button>
         <button type="button" data-page="models">模型</button>
         <button type="button" data-page="calls">调用记录</button>
         <button type="button" data-page="usage">用量</button>
@@ -78,6 +79,18 @@
       <section id="page-agent" class="settings-page" aria-labelledby="agent-title" hidden>
         <header class="settings-heading"><h1 id="agent-title">Agent</h1></header>
         <div class="settings-group">
+          <h2>执行</h2>
+          <div class="settings-card">
+            <form class="setting-row">
+              <label for="agent-request-limit"><strong>每轮模型请求上限</strong><small>默认 100 次。设为 0 可取消次数限制，下次发送时生效。</small></label>
+              <div class="setting-actions">
+                <input id="agent-request-limit" type="number" min="0" max="9007199254740991" step="1" required data-setting="agent.maxModelRequestsPerTurn">
+                <span class="setting-unit">次</span><button type="submit">保存</button>
+              </div>
+            </form>
+          </div>
+        </div>
+        <div class="settings-group">
           <h2>提示词</h2>
           <div class="settings-card">
             <label class="setting-row">
@@ -97,6 +110,22 @@
               <button type="submit">保存</button>
             </form>
           </div>
+        </div>
+      </section>
+      <section id="page-skills" class="settings-page" aria-labelledby="skills-title" hidden>
+        <header class="settings-heading">
+          <h1 id="skills-title">Skills</h1>
+          <div class="setting-actions">
+            <select id="skills-folder" aria-label="工作区根目录" hidden></select>
+            <button type="button" id="skills-refresh" disabled>重新扫描</button>
+          </div>
+        </header>
+        <p id="skills-path" class="skills-path" hidden></p>
+        <p id="skills-status" role="status"></p>
+        <div id="skills-list" class="settings-card" hidden></div>
+        <div id="skills-issues" class="settings-group" hidden>
+          <h2>扫描提示</h2>
+          <div id="skills-issue-list" class="settings-card"></div>
         </div>
       </section>
       <section id="page-calls" class="settings-page" aria-labelledby="calls-title" hidden>

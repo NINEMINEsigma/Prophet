@@ -28,6 +28,7 @@ let deferred;
 let followUp;
 let draft;
 let lastSelection;
+let revealedChange;
 let request = 0;
 
 function announce(text) {
@@ -135,7 +136,10 @@ function editorUpdated(update) {
     queued = queued ? queued.compose(update.changes) : update.changes;
     flush();
   }
-  if (update.selectionSet && view) postSelection();
+  if (update.selectionSet && view) {
+    revealedChange = undefined;
+    postSelection();
+  }
 }
 
 function replaceDocument(oldText, newText) {
@@ -158,6 +162,7 @@ function showState(data, keepQueue = false) {
   }
   const prior = current;
   current = data;
+  revealedChange = undefined;
   confirmed = text;
   const visible = queued ? queued.apply(text) : text;
   let highlights = changeDecorations(data, text);
@@ -180,7 +185,10 @@ function showState(data, keepQueue = false) {
   get("summary").textContent = data.blocks.length ? `${data.blocks.length} pending` : "No pending changes";
   for (const id of ["previous", "next", "keep", "native-diff"]) get(id).disabled = !data.blocks.length;
   get("undo").disabled = !data.blocks.length || data.blocks.some(block => block.conflict);
-  if (!prior && data.blocks.length) reveal(data.blocks[0].after.start);
+  if (!prior && data.blocks.length) {
+    const first = changeTargets()[0];
+    if (first) revealChange(first);
+  }
   postSelection();
 }
 
@@ -219,12 +227,47 @@ function reveal(line) {
   view.dispatch({ selection: { anchor: target.from }, effects: EditorView.scrollIntoView(target.from, { y: "center" }) });
 }
 
+function changeTargets() {
+  const targets = [];
+  view.state.field(decorations).between(0, view.state.doc.length, (position, _end, { spec }) => {
+    if (spec.widget instanceof ChangeWidget) targets.push({ index: spec.widget.index, position });
+  });
+  return targets.sort((left, right) => left.index - right.index);
+}
+
+function revealChange({ index, position }) {
+  const document = view.state.doc;
+  view.dispatch({ selection: { anchor: position } });
+  revealedChange = index;
+  view.requestMeasure({
+    key: revealChange,
+    read(editor) {
+      if (revealedChange !== index || editor.state.doc !== document) return;
+      const line = editor.lineBlockAt(position);
+      const parts = Array.isArray(line.type) ? line.type : [line];
+      const widget = parts.find(part => part.widget instanceof ChangeWidget && part.widget.index === index);
+      const top = widget?.top ?? line.top;
+      return (top + editor.documentPadding.top) / editor.scaleY;
+    },
+    write(top, editor) {
+      if (top !== undefined) editor.scrollDOM.scrollTop = top;
+    },
+  });
+}
+
 function navigate(forward) {
-  const line = view.state.doc.lineAt(view.state.selection.main.head).number - 1;
-  const blocks = current.blocks;
-  const block = forward ? blocks.find(item => item.after.start > line) ?? blocks[0]
-    : blocks.findLast(item => item.after.start < line) ?? blocks.at(-1);
-  if (block) reveal(block.after.start);
+  if (!view) return;
+  const targets = changeTargets();
+  if (!targets.length) return;
+  const selected = targets.findIndex(target => target.index === revealedChange);
+  if (selected !== -1) {
+    const step = forward ? 1 : -1;
+    revealChange(targets[(selected + step + targets.length) % targets.length]);
+    return;
+  }
+  const head = view.state.selection.main.head;
+  revealChange(forward ? targets.find(target => target.position > head) ?? targets[0]
+    : targets.findLast(target => target.position < head) ?? targets.at(-1));
 }
 
 window.addEventListener("message", ({ data }) => {

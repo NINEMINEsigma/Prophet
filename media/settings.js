@@ -26,6 +26,8 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
   let detailTab = "summary";
   let activeCall;
   let promptFolder;
+  let skillsFolder;
+  let skillsRequest = 0;
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -56,6 +58,7 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
     window.scrollTo(0, 0);
     if (page === "models") postProphetMessage("models-ready");
     if (page === "usage") postProphetMessage("settings-usage");
+    if (page === "skills") loadSkills();
     if (page === "calls") {
       turn = turnId;
       get("call-filter").hidden = !turn;
@@ -80,12 +83,56 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
       else field.value = data.values[key];
     }
     get("data-file").textContent = data.dataFile;
-    const selector = get("prompt-folder");
-    const previous = promptFolder ?? data.folder;
-    selector.replaceChildren(...data.folders.map(folder => new Option(folder.name, folder.id)));
-    if (data.folders.some(folder => folder.id === previous)) selector.value = previous;
-    selector.hidden = data.folders.length < 2;
-    get("refresh-prompts").disabled = !data.trusted || !selector.value;
+    for (const [id, previous] of [["prompt-folder", promptFolder], ["skills-folder", skillsFolder]]) {
+      const selector = get(id);
+      const selected = previous ?? data.folder;
+      selector.replaceChildren(...data.folders.map(folder => new Option(folder.name, folder.id)));
+      if (data.folders.some(folder => folder.id === selected)) selector.value = selected;
+      selector.hidden = data.folders.length < 2;
+    }
+    get("refresh-prompts").disabled = !data.trusted || !get("prompt-folder").value;
+    if (page === "skills") loadSkills();
+  }
+
+  function loadSkills() {
+    get("skills-refresh").disabled = true;
+    get("skills-path").hidden = true;
+    get("skills-status").textContent = "正在扫描工作区技能…";
+    get("skills-list").hidden = get("skills-issues").hidden = true;
+    postProphetMessage("settings-skills", { request: ++skillsRequest, folder: get("skills-folder").value });
+  }
+
+  function showSkills({ folderPath, trusted, skills, issues }) {
+    const workspace = get("skills-path");
+    workspace.hidden = !folderPath;
+    workspace.textContent = folderPath ?? "";
+    get("skills-refresh").disabled = !folderPath || !trusted;
+    get("skills-status").textContent = !folderPath ? "请在 VS Code 中打开包含技能目录的工作区。"
+      : !trusted ? "请在 VS Code 中信任此工作区以加载技能。"
+      : skills.length ? `已发现 ${skills.length} 个技能。聊天中可用 $技能名 指定。`
+      : "未发现可用技能。请在 .prophet/skills 或 .agents/skills 下为每个技能创建包含 SKILL.md 的目录。";
+    const list = get("skills-list");
+    list.hidden = !skills.length;
+    const folder = get("skills-folder").value;
+    list.replaceChildren(...skills.map(skill => {
+      const row = element("div", undefined, "setting-row");
+      const summary = element("div");
+      summary.append(element("strong", skill.name), element("small", skill.description), element("small", skill.path));
+      const button = element("button", "打开文件");
+      button.type = "button";
+      button.setAttribute("aria-label", `打开 ${skill.name} 的 SKILL.md`);
+      button.addEventListener("click", () => postProphetMessage("settings-open-skill", { folder, path: skill.path }));
+      row.append(summary, button);
+      return row;
+    }));
+    get("skills-issues").hidden = !issues.length;
+    get("skills-issue-list").replaceChildren(...issues.map(issue => {
+      const row = element("div", undefined, "setting-row");
+      const summary = element("div");
+      summary.append(element("strong", issue.path), element("small", issue.message));
+      row.append(summary);
+      return row;
+    }));
   }
 
   function loadCalls(reset = false) {
@@ -235,6 +282,7 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
         notice(data.error ?? "设置已保存。", Boolean(data.error));
         break;
       }
+      case "settings-skills": if (data.request === skillsRequest) showSkills(data); break;
       case "settings-calls": if (data.request === listRequest) callRows(data); break;
       case "settings-call": if (data.request === detailRequest && page === "calls") showDetail(data.record); break;
       case "settings-usage": usage.update(data.rows); break;
@@ -253,6 +301,8 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
     }
   }
   get("prompt-folder").addEventListener("change", event => { promptFolder = event.currentTarget.value; });
+  get("skills-folder").addEventListener("change", event => { skillsFolder = event.currentTarget.value; loadSkills(); });
+  get("skills-refresh").addEventListener("click", loadSkills);
   for (const button of document.querySelectorAll("[data-command]")) {
     button.addEventListener("click", () => postProphetMessage("settings-command",
       { action: button.dataset.command, folder: get("prompt-folder").value }));

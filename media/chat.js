@@ -5,6 +5,11 @@
   const scroller = get("scroller");
   const turns = get("turns");
   const question = get("question");
+  const questionFormat = get("question-format");
+  const skillSuggestions = get("skill-suggestions");
+  const skillMatches = get("skill-matches");
+  const manageSkills = get("manage-skills");
+  const skillMentionPattern = /(?<![\p{L}\p{N}_$-])\$([\p{L}\p{N}-]+)(?![\p{L}\p{N}_-])|(?<![\p{L}\p{N}_.\/\\:$-])\/([\p{L}\p{N}-]+)(?![\p{L}\p{N}_.\/\\:-])/gu;
   const model = get("model");
   const modelPicker = get("model-picker");
   const modelOptions = get("model-options");
@@ -29,6 +34,10 @@
   let contextRequest = 0;
   let contextTimer;
   let pendingFiles = [];
+  let skillRequest = 0;
+  let skillMenu;
+  let skillNames = new Set();
+  let composingQuestion = false;
 
   const send = (type, data) => vscode.postMessage({ type, ...data });
 
@@ -41,6 +50,7 @@
   function submit() {
     const value = question.value;
     if (!state?.selected || state.busy || !value.trim()) return;
+    closeSkillSuggestions();
     get("send").disabled = true;
     notice.textContent = "";
     send("send", { question: value });
@@ -107,6 +117,137 @@
     if (className) node.className = className;
     if (text) node.textContent = text;
     return node;
+  }
+
+  function skillMention() {
+    const cursor = question.selectionStart;
+    if (question.disabled || composingQuestion || cursor !== question.selectionEnd) return;
+    const before = question.value.slice(0, cursor);
+    const token = /(?<![\p{L}\p{N}_$-])(\$)([\p{L}\p{N}-]*)$/u.exec(before)
+      ?? /(?<![\p{L}\p{N}_.\/\\:$-])(\/)([\p{L}\p{N}-]*)$/u.exec(before);
+    if (!token || token.index + token[0].length !== cursor) return;
+    const suffix = /^[\p{L}\p{N}-]*/u.exec(question.value.slice(cursor))[0];
+    const end = cursor + suffix.length;
+    if (token[1] === "/" && /^[_.\/\\:]/.test(question.value.slice(end))) return;
+    return { start: token.index, end, marker: token[1], query: token[2] };
+  }
+
+  function requestWorkspaceSkills() {
+    const request = ++skillRequest;
+    send("workspace-skills", { request });
+    return request;
+  }
+
+  function syncQuestionFormat() {
+    if (questionFormat.hidden) return;
+    questionFormat.style.width = `${question.clientWidth}px`;
+    questionFormat.scrollTop = question.scrollTop;
+    questionFormat.scrollLeft = question.scrollLeft;
+  }
+
+  function renderSkillTokens() {
+    const value = question.value;
+    const matches = composingQuestion ? [] : [...value.matchAll(skillMentionPattern)]
+      .filter(match => match.index !== skillMenu?.start && skillNames.has(match[1] ?? match[2]));
+    questionFormat.hidden = !matches.length;
+    question.classList.toggle("show-skill-tokens", Boolean(matches.length));
+    if (!matches.length) {
+      questionFormat.replaceChildren();
+      return;
+    }
+    const formatted = document.createDocumentFragment();
+    let offset = 0;
+    for (const match of matches) {
+      formatted.append(value.slice(offset, match.index), element("span", "skill-token", match[0]));
+      offset = match.index + match[0].length;
+    }
+    formatted.append(value.slice(offset), "\u200b");
+    questionFormat.replaceChildren(formatted);
+    syncQuestionFormat();
+  }
+
+  function closeSkillSuggestions() {
+    skillMenu = undefined;
+    skillSuggestions.hidden = true;
+    question.removeAttribute("aria-activedescendant");
+    renderSkillTokens();
+  }
+
+  function openSkillsSettings() {
+    closeSkillSuggestions();
+    send("manage-skills");
+  }
+
+  function highlightSkill(index, scroll = false) {
+    skillMenu.selected = index;
+    const options = [...skillMatches.children, manageSkills];
+    for (const [position, option] of options.entries()) {
+      option.setAttribute("aria-selected", String(position === index));
+    }
+    const option = options[index];
+    if (option) question.setAttribute("aria-activedescendant", option.id);
+    else question.removeAttribute("aria-activedescendant");
+    if (scroll && option !== manageSkills) option?.scrollIntoView({ block: "nearest" });
+  }
+
+  function showSkillSuggestions(mention) {
+    skillMenu.query = mention.query;
+    const query = mention.query.toLowerCase();
+    const { skills } = skillMenu;
+    const matches = skills?.filter(skill => skill.name.toLowerCase().includes(query)) ?? [];
+    skillMenu.matches = matches;
+    const status = get("skill-status");
+    status.hidden = matches.length > 0;
+    status.textContent = !skills ? "Loading workspace skills…"
+      : !skills.length ? "No skills in the current workspace." : "No matching skills.";
+    skillMatches.hidden = !matches.length;
+    skillMatches.replaceChildren(...matches.map(({ name, description }, index) => {
+      const option = element("div", "skill-option");
+      option.id = `skill-option-${index}`;
+      option.dataset.skillIndex = String(index);
+      option.setAttribute("role", "option");
+      const title = element("span", "skill-name");
+      const label = `${mention.marker}${name}`;
+      if (query) {
+        const start = name.toLowerCase().indexOf(query) + 1;
+        const end = start + query.length;
+        title.append(label.slice(0, start), element("span", "skill-match", label.slice(start, end)), label.slice(end));
+      } else {
+        title.textContent = label;
+      }
+      option.append(title, element("small", "skill-description", description));
+      return option;
+    }));
+    skillSuggestions.hidden = false;
+    highlightSkill(matches.length ? 0 : -1);
+    skillMatches.scrollTop = 0;
+    renderSkillTokens();
+  }
+
+  function updateSkillSuggestions() {
+    const mention = skillMention();
+    if (!mention) return closeSkillSuggestions();
+    if (skillMenu?.start !== mention.start) {
+      skillMenu = { start: mention.start, request: requestWorkspaceSkills() };
+    }
+    showSkillSuggestions(mention);
+  }
+
+  function insertSkill(index) {
+    if (index === skillMenu?.matches.length) return openSkillsSettings();
+    const skill = skillMenu?.matches[index];
+    const mention = skillMention();
+    if (!skill || !mention || skillMenu.start !== mention.start) return;
+    closeSkillSuggestions();
+    const existingSpace = /[ \t]/.test(question.value.charAt(mention.end));
+    question.setRangeText(`${mention.marker}${skill.name}${existingSpace ? "" : " "}`, mention.start, mention.end, "end");
+    if (existingSpace) {
+      const next = question.selectionEnd + 1;
+      question.setSelectionRange(next, next);
+    }
+    renderSkillTokens();
+    keepDraft();
+    requestContext(200);
   }
 
   function renderPendingFiles(files) {
@@ -396,7 +537,7 @@
   });
 
   const toolNames = {
-    list_files: "List files", search_text: "Search", read_file: "Read file", workspace_symbols: "Find symbols",
+    list_files: "List files", search_text: "Search", read_file: "Read file", load_skill: "Load skill", workspace_symbols: "Find symbols",
     diagnostics: "Check diagnostics", replace_text: "Edit file", create_file: "Create file", run_terminal: "Run command",
     ask_user: "Ask user", update_plan: "Plan",
   };
@@ -722,6 +863,8 @@
     if (model.disabled || changed) closeModelOptions();
     else if (!modelOptions.hidden) renderModelOptions();
     question.disabled = !configured || (state.busy && !state.activeTurn);
+    if (question.disabled || changed || state.accepted || typeof state.draft === "string") closeSkillSuggestions();
+    else renderSkillTokens();
     if (changed || !state.selected) showContext(false);
     contextToggle.hidden = !state.selected;
     if (changed || modelChanged || state.contextUsage) renderContext(state.contextUsage, true);
@@ -735,6 +878,15 @@
 
   window.addEventListener("message", ({ data }) => {
     if (data.type === "state") render(data);
+    if (data.type === "workspace-skills" && data.request === skillRequest) {
+      skillNames = new Set(data.skills.map(skill => skill.name));
+      if (data.request === skillMenu?.request) {
+        skillMenu.skills = data.skills;
+        updateSkillSuggestions();
+      } else {
+        renderSkillTokens();
+      }
+    }
     if (data.type === "pending-review") renderPendingFiles(data.files);
     if (data.type === "context" && (state?.busy
       ? data.turn && data.turn === state.activeTurn
@@ -770,7 +922,37 @@
   });
   get("keep-all").addEventListener("click", () => decideFiles(pendingFiles, false));
   get("undo-all").addEventListener("click", () => decideFiles(pendingFiles.filter(file => !file.conflict), true));
-  question.addEventListener("input", () => { keepDraft(); requestContext(200); });
+  question.addEventListener("input", event => {
+    keepDraft();
+    requestContext(200);
+    if (!event.isComposing) updateSkillSuggestions();
+  });
+  question.addEventListener("compositionstart", () => {
+    composingQuestion = true;
+    closeSkillSuggestions();
+  });
+  question.addEventListener("compositionend", () => {
+    composingQuestion = false;
+    updateSkillSuggestions();
+  });
+  question.addEventListener("blur", closeSkillSuggestions);
+  question.addEventListener("scroll", syncQuestionFormat);
+  window.addEventListener("resize", syncQuestionFormat);
+  question.addEventListener("selectionchange", () => {
+    if (!skillMenu) return;
+    const mention = skillMention();
+    if (mention?.start !== skillMenu.start) closeSkillSuggestions();
+    else if (mention.query !== skillMenu.query) showSkillSuggestions(mention);
+  });
+  skillMatches.addEventListener("mousedown", event => {
+    if (event.target.closest("[data-skill-index]")) event.preventDefault();
+  });
+  skillMatches.addEventListener("click", event => {
+    const option = event.target.closest("[data-skill-index]");
+    if (option) insertSkill(Number(option.dataset.skillIndex));
+  });
+  manageSkills.addEventListener("mousedown", event => event.preventDefault());
+  manageSkills.addEventListener("click", openSkillsSettings);
   contextToggle.addEventListener("click", () => showContext(contextDetails.hidden));
   get("context-close").addEventListener("click", () => showContext(false, true));
   document.addEventListener("keydown", event => {
@@ -782,7 +964,29 @@
   });
   question.addEventListener("keydown", event => {
     // Chromium can report an IME confirmation as Enter even after composition ends.
-    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (skillMenu && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const count = skillMenu.matches.length + 1;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSkillSuggestions();
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        const start = skillMenu.selected < 0 && delta < 0 ? 0 : skillMenu.selected;
+        highlightSkill((start + delta + count) % count, true);
+        return;
+      }
+      if (skillMenu.selected >= 0 && (event.key === "Enter" || event.key === "Tab")) {
+        event.preventDefault();
+        if (!event.repeat) insertSkill(skillMenu.selected);
+        return;
+      }
+    }
+    if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (!event.repeat) submit();
   });
@@ -827,4 +1031,5 @@
     if (!modelPicker.contains(event.target)) closeModelOptions();
   });
   send("ready");
+  requestWorkspaceSkills();
 })();

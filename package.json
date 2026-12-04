@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.2.13",
+  "version": "0.2.20",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,
@@ -24,7 +24,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Chat is available. Agent tools, workspace rules, editor context, inline completions and Git diff analysis require a trusted workspace."
+      "description": "Chat is available. Agent tools, workspace rules, workspace skills, editor context, inline completions and Git diff analysis require a trusted workspace."
     }
   },
   "scripts": {
@@ -187,6 +187,14 @@
           "scope": "application",
           "description": "Include .prophet/rules.md from the selected trusted workspace folder in chat requests."
         },
+        "prophet.agent.maxModelRequestsPerTurn": {
+          "type": "integer",
+          "default": 100,
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "scope": "application",
+          "description": "Maximum number of model requests in a single chat turn. Set to 0 to disable the request count limit."
+        },
         "prophet.provider.requestTimeoutSeconds": {
           "type": "integer",
           "default": 3600,
@@ -223,7 +231,8 @@
     "diff": "^9.0.0",
     "eventsource-parser": "^3.0.6",
     "markdown-it": "^15.0.3",
-    "undici": "^7.30.2"
+    "undici": "^7.30.2",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@codemirror/lang-javascript": "^6.2.5",

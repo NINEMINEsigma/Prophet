@@ -95,6 +95,39 @@ test("a conversation resumed from another window preserves its previous partial 
   }
 });
 
+test("follow-ups retain the task and saved progress from a failed turn", () => {
+  const store = new Store(":memory:");
+  const trace = {
+    input: "$chart Build the chart page",
+    messages: [
+      { role: "assistant", content: "", calls: [{ id: "unfinished", name: "read_file", arguments: "{}" }] },
+    ],
+    activity: [
+      { name: "create_file", title: "chart.html", status: "complete", output: "Created chart.html." },
+      { name: "update_plan", title: "", status: "complete", output: "✓ Build the chart page" },
+      { name: "read_file", title: "draft.html", status: "running" },
+    ],
+  };
+  try {
+    const first = store.beginTurn("workspace", "conversation", trace.input, undefined, model, { trace });
+    store.checkpoint(first.id, "The chart is in place.", {}, 100, "failed", "Request limit reached", trace);
+    const followUp = store.beginTurn("workspace", "conversation", "Continue", undefined, model, {
+      trace: { input: "Continue", messages: [], activity: [] },
+    });
+    assert.deepEqual(followUp.history.map(message => message.role), ["user", "assistant"]);
+    assert.equal(followUp.history[0].content, trace.input);
+    const reply = followUp.history[1];
+    assert.equal(reply.calls, undefined);
+    assert.match(reply.content, /The chart is in place/);
+    assert.match(reply.content, /Created chart\.html/);
+    assert.match(reply.content, /✓ Build the chart page/);
+    assert.doesNotMatch(reply.content, /draft\.html/);
+    assert.doesNotMatch(store.history("conversation", false)[1].content, /chart\.html/);
+  } finally {
+    store.close();
+  }
+});
+
 test("imports the original base URL, path mode and API key from local-cursor-server", () => {
   const directory = mkdtempSync(join(tmpdir(), "prophet-import-"));
   const filename = join(directory, "cursor-byok.db");

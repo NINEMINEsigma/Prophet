@@ -6,6 +6,7 @@ import type { ToolCall, ToolDefinition } from "../provider-tools";
 import type { ChangeReview } from "../review";
 import type { ToolExecution } from "./run";
 import { runTerminal } from "./terminal";
+import type { WorkspaceSkill } from "./workspace-skills";
 
 const ignored = "**/{.git,.hg,.svn,.venv,node_modules,vendor,dist,build,target,coverage,__pycache__}/**";
 const credentials = /^(?:\.env(?:$|\.(?!example$|sample$|template$))|\.npmrc$|\.pypirc$|id_(?:rsa|ed25519)(?:$|\.pem$))|\.(?:key|pfx|p12)$/i;
@@ -24,6 +25,7 @@ export const workspaceToolDefinitions: readonly ToolDefinition[] = [
   definition("list_files", "Find paths in the workspace. Start with a directory or a file glob to orient yourself.", { directory: pathProperty, glob: flag }),
   definition("search_text", "Search files for a literal string. Returns paths, line numbers and matching lines. Narrow the glob for large projects.", { query: string, glob: flag }, ["query"]),
   definition("read_file", "Read numbered lines from a UTF-8 text file, including unsaved changes in an open editor.", { path: pathProperty, start_line: integer, end_line: integer }, ["path"]),
+  definition("load_skill", "Read the full SKILL.md for a skill listed in the current workspace skill catalog.", { name: { ...string, description: "Exact skill name from the catalog." } }, ["name"]),
   definition("workspace_symbols", "Find definitions using VS Code language providers. Returns workspace paths and line numbers.", { query: string }, ["query"]),
   definition("diagnostics", "Read VS Code Problems for a workspace file or folder. Returns severity, message and line number.", { path: pathProperty }),
   definition("replace_text", "Replace one exact, unique excerpt in a workspace file using the editor. Read it first and include enough context to identify the match.",
@@ -85,7 +87,7 @@ function sameUri(left: vscode.Uri, right: vscode.Uri) {
   return left.scheme === "file" && right.scheme === "file" ? relative(left.fsPath, right.fsPath) === "" : left.toString() === right.toString();
 }
 
-async function fileText(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
+export async function readWorkspaceFile(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
   await inFolder(folder, uri);
   const open = vscode.workspace.textDocuments.find(document => sameUri(document.uri, uri));
   if (open?.isDirty) return open.getText();
@@ -98,7 +100,8 @@ async function fileText(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
 
 export class WorkspaceTools {
   constructor(private readonly active: vscode.WorkspaceFolder, private readonly signal: AbortSignal,
-    private readonly review: ChangeReview, readonly definitions: readonly ToolDefinition[]) {}
+    private readonly review: ChangeReview, readonly definitions: readonly ToolDefinition[],
+    private readonly skills: readonly WorkspaceSkill[] = []) {}
 
   private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
     const source = new vscode.CancellationTokenSource();
@@ -132,7 +135,7 @@ export class WorkspaceTools {
     for (const { uri, path } of files) {
       this.signal.throwIfAborted();
       let source: string;
-      try { source = await fileText(folder, uri); } catch { continue; }
+      try { source = await readWorkspaceFile(folder, uri); } catch { continue; }
       const rows = source.split(/\r?\n/);
       for (const [index, line] of rows.entries()) {
         if (!line.toLowerCase().includes(query)) continue;
@@ -146,7 +149,7 @@ export class WorkspaceTools {
 
   private async read(folder: vscode.WorkspaceFolder, args: Record<string, unknown>) {
     const path = required(args, "path");
-    const lines = (await fileText(folder, uriFor(folder, path))).split(/\r?\n/);
+    const lines = (await readWorkspaceFile(folder, uriFor(folder, path))).split(/\r?\n/);
     const start = Number.isSafeInteger(args.start_line) ? Math.max(1, Number(args.start_line)) : 1;
     const requestedEnd = Number.isSafeInteger(args.end_line) ? Number(args.end_line) : start + 249;
     if (requestedEnd < start) throw new Error("end_line must be greater than or equal to start_line.");
@@ -212,6 +215,7 @@ export class WorkspaceTools {
       if (!folder) throw new Error("Choose one of the current workspace folders.");
       const result = await this.execute(call.name, folder, args);
       const execution: ToolExecution = typeof result === "string" ? { text: result } : result;
+      if (call.name === "load_skill") return execution;
       const text = limited(execution.text);
       return { ...execution, text, output: execution.output ?? (text === execution.text ? undefined : execution.text) };
     } catch (error) {
@@ -229,6 +233,13 @@ export class WorkspaceTools {
       }
       case "search_text": return this.search(folder, args);
       case "read_file": return this.read(folder, args);
+      case "load_skill": {
+        const skillName = required(args, "name");
+        const skill = this.skills.find(item => item.name === skillName);
+        if (!skill || !sameUri(folder.uri, this.active.uri)) throw new Error("Choose a skill from the current workspace skill catalog.");
+        const source = await readWorkspaceFile(folder, uriFor(folder, skill.path));
+        return `${skill.path}\n\n${source}`;
+      }
       case "workspace_symbols": {
         const symbols = await vscode.commands.executeCommand<vscode.SymbolInformation[]>("vscode.executeWorkspaceSymbolProvider", required(args, "query"));
         return symbols?.flatMap(symbol => {

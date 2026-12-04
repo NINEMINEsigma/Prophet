@@ -478,17 +478,45 @@ main {
 
 .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 
+.question-editor { position: relative; }
+
+.composer #question, #question-format {
+  padding: 3px 2px;
+  font: inherit;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+#question-format {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.skill-token {
+  --token-ink: var(--vscode-editorWarning-foreground, #d5a944);
+  --token-background: color-mix(in srgb, var(--token-ink) 15%, var(--surface));
+  border-radius: 3px;
+  color: var(--token-ink);
+  background: var(--token-background);
+  box-shadow: 0 1px var(--token-background), 0 -1px var(--token-background);
+  box-decoration-break: clone;
+}
+
 .composer #question {
+  position: relative;
   display: block;
   width: 100%;
   min-height: 30px;
   max-height: 36dvh;
   field-sizing: content;
   resize: none;
-  padding: 3px 2px;
   margin: 0;
-  line-height: 1.5;
   color: var(--foreground);
+  caret-color: var(--foreground);
   background: transparent;
   border: 0;
   border-radius: 0;
@@ -497,6 +525,11 @@ main {
 }
 
 .composer #question:focus { outline: none; box-shadow: none; }
+.composer #question.show-skill-tokens { color: transparent; }
+.composer #question.show-skill-tokens::selection {
+  color: var(--vscode-editor-selectionForeground, var(--foreground));
+  background: var(--vscode-editor-selectionBackground, #3873aa);
+}
 .composer #question::placeholder { color: var(--vscode-input-placeholderForeground, var(--muted)); opacity: 1; }
 .composer-toolbar { min-width: 0; margin-top: 3px; }
 
@@ -545,14 +578,11 @@ main {
 #model:hover:enabled, #model[aria-expanded="true"] { background: var(--hover); }
 #model[aria-expanded="true"] .glyph { transform: rotate(180deg); }
 
-#model-options {
+#model-options, #skill-suggestions {
   position: absolute;
   z-index: 1;
   inset-inline-start: 0;
   bottom: calc(100% + 6px);
-  width: max-content;
-  min-width: min(160px, calc(100vw - 2 * var(--gutter) - 18px));
-  max-width: calc(100vw - 2 * var(--gutter) - 18px);
   max-height: min(16rem, 42dvh);
   overflow: auto;
   padding: 3px;
@@ -563,6 +593,55 @@ main {
   scrollbar-width: thin;
   scrollbar-color: var(--vscode-scrollbarSlider-background, #808b9a60) transparent;
 }
+
+#model-options {
+  width: max-content;
+  min-width: min(160px, calc(100vw - 2 * var(--gutter) - 18px));
+  max-width: calc(100vw - 2 * var(--gutter) - 18px);
+}
+
+#skill-suggestions {
+  display: flex;
+  flex-direction: column;
+  bottom: calc(100% + 3px);
+  width: min(100%, 288px);
+  overflow: hidden;
+  padding: 3px;
+  border-color: var(--card-outline);
+  background: var(--vscode-editorSuggestWidget-background, var(--surface));
+}
+#skill-options { display: flex; flex-direction: column; min-height: 0; }
+#skill-matches { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+#skill-status, .skill-option { padding: 4px 7px; }
+#skill-status, .skill-description { color: var(--muted); }
+.skill-option { border-radius: 4px; cursor: pointer; }
+.skill-option:hover, .skill-option[aria-selected="true"], #manage-skills:hover, #manage-skills[aria-selected="true"] {
+  background: var(--vscode-list-hoverBackground, var(--hover));
+}
+.skill-option[aria-selected="true"] { box-shadow: inset 2px 0 var(--accent); }
+.skill-name { display: block; font-weight: 600; }
+.skill-match { color: var(--accent); }
+.skill-name, .skill-description {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#manage-skills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  min-height: 25px;
+  margin-top: 2px;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--foreground);
+  background: transparent;
+  text-align: start;
+}
+#manage-skills .glyph { width: 13px; height: 13px; color: var(--accent); }
 
 .model-option {
   display: flex;

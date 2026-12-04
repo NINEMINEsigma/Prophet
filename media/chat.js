@@ -28,7 +28,10 @@
     undo: "m4.5 4.5 7 7m0-7-7 7",
   };
   let state;
-  let draft = vscode.getState() ?? {};
+  const saved = vscode.getState() ?? {};
+  const drafts = saved.drafts ?? (saved.conversation ? { [saved.conversation]: saved } : {});
+  let draft = {};
+  let tabSignature = "";
   let modelSearch = "";
   let lastModelKey = 0;
   let contextRequest = 0;
@@ -36,20 +39,34 @@
   let pendingFiles = [];
   let skillRequest = 0;
   let skillMenu;
+  let commandNames = new Set();
   let skillNames = new Set();
   let composingQuestion = false;
 
-  const send = (type, data) => vscode.postMessage({ type, ...data });
+  const send = (type, data) => vscode.postMessage({ type, conversation: state?.conversation, ...data });
 
   function keepDraft() {
     if (!state) return;
     draft = { conversation: state.conversation, question: question.value, beforeEdit: draft.beforeEdit };
-    vscode.setState(draft);
+    drafts[state.conversation] = draft;
+    vscode.setState({ drafts });
+    updateSendButton();
+  }
+
+  function immediateCommand() {
+    const value = question.value.trim();
+    return state?.immediateCommands.some(name => value === `/${name}`);
+  }
+
+  function updateSendButton() {
+    const blocked = !state || (state.busy && !immediateCommand());
+    get("send").hidden = Boolean(state?.busy && blocked);
+    get("send").disabled = blocked;
   }
 
   function submit() {
     const value = question.value;
-    if (!state?.selected || state.busy || !value.trim()) return;
+    if (!state || (state.busy && !immediateCommand()) || !value.trim()) return;
     closeSkillSuggestions();
     get("send").disabled = true;
     notice.textContent = "";
@@ -94,7 +111,7 @@
         segment.style.width = `${100 * count / Math.max(usage.window ?? 0, total, 1)}%`;
       });
       note.textContent = usage.overBudget ? "This input exceeds the model’s usable context window."
-        : usage.omittedTurns ? `${usage.omittedTurns} earlier ${usage.omittedTurns === 1 ? "turn excluded" : "turns excluded"} to fit the context window.`
+        : usage.omittedTurns ? `${usage.omittedTurns} earlier ${usage.omittedTurns === 1 ? "turn" : "turns"} will be ${state.overflow === "summary" ? "summarized" : "excluded"} to fit the context window.`
           : usage.window === undefined ? "Set a context window in Manage models to see the percentage." : "";
     } else {
       note.textContent = pending ? "Estimating context…" : "Context estimate unavailable.";
@@ -148,7 +165,8 @@
   function renderSkillTokens() {
     const value = question.value;
     const matches = composingQuestion ? [] : [...value.matchAll(skillMentionPattern)]
-      .filter(match => match.index !== skillMenu?.start && skillNames.has(match[1] ?? match[2]));
+      .filter(match => match.index !== skillMenu?.start && (skillNames.has(match[1] ?? match[2])
+        || (match[2] && !value.slice(0, match.index).trim() && commandNames.has(match[2]))));
     questionFormat.hidden = !matches.length;
     question.classList.toggle("show-skill-tokens", Boolean(matches.length));
     if (!matches.length) {
@@ -180,47 +198,78 @@
 
   function highlightSkill(index, scroll = false) {
     skillMenu.selected = index;
-    const options = [...skillMatches.children, manageSkills];
+    const options = [...skillMatches.querySelectorAll("[data-skill-index]"), manageSkills];
     for (const [position, option] of options.entries()) {
       option.setAttribute("aria-selected", String(position === index));
     }
     const option = options[index];
     if (option) question.setAttribute("aria-activedescendant", option.id);
     else question.removeAttribute("aria-activedescendant");
-    if (scroll && option !== manageSkills) option?.scrollIntoView({ block: "nearest" });
+    if (scroll) option?.scrollIntoView({ block: "nearest" });
   }
 
   function showSkillSuggestions(mention) {
     skillMenu.query = mention.query;
     const query = mention.query.toLowerCase();
     const { skills } = skillMenu;
-    const matches = skills?.filter(skill => skill.name.toLowerCase().includes(query)) ?? [];
+    const commands = mention.marker === "/" && !question.value.slice(0, mention.start).trim() ? skillMenu.commands ?? [] : [];
+    const matching = items => items.filter(item => item.name.toLowerCase().includes(query));
+    const matchingSkills = matching(skills ?? []);
+    const matches = [];
+    const groups = [];
+    function group(label) {
+      const node = element("div", "suggestion-group");
+      node.setAttribute("role", "group");
+      node.setAttribute("aria-label", label);
+      node.append(element("div", "suggestion-heading", label));
+      groups.push(node);
+      return node;
+    }
+    function option(node, entry) {
+      const index = matches.push(entry) - 1;
+      const row = element("div", "skill-option");
+      row.id = `skill-option-${index}`;
+      row.dataset.skillIndex = String(index);
+      row.setAttribute("role", "option");
+      node.append(row);
+      return row;
+    }
+    function addMatch(node, item, marker) {
+      const row = option(node, { ...item, marker });
+      const title = element("span", "skill-name");
+      const label = `${marker}${item.name}`;
+      if (query) {
+        const start = item.name.toLowerCase().indexOf(query) + 1;
+        const end = start + query.length;
+        title.append(label.slice(0, start), element("span", "skill-match", label.slice(start, end)), label.slice(end));
+      } else title.textContent = label;
+      row.title = item.description;
+      row.append(title, element("small", "skill-description", item.description));
+    }
+    if (matchingSkills.length) {
+      const node = group("Skills");
+      const visible = query || skillMenu.expanded ? matchingSkills : matchingSkills.slice(0, 3);
+      for (const item of visible) addMatch(node, item, commands.some(command => command.name === item.name) ? "$" : mention.marker);
+      if (visible.length < matchingSkills.length) {
+        const more = option(node, { expand: true });
+        more.classList.add("show-more");
+        more.textContent = `Show ${matchingSkills.length - visible.length} more`;
+      }
+    }
+    const matchingCommands = matching(commands);
+    if (matchingCommands.length) {
+      const node = group("Commands");
+      for (const item of matchingCommands) addMatch(node, item, "/");
+    }
     skillMenu.matches = matches;
     const status = get("skill-status");
     status.hidden = matches.length > 0;
-    status.textContent = !skills ? "Loading workspace skills…"
-      : !skills.length ? "No skills in the current workspace." : "No matching skills.";
+    status.textContent = skills ? "No matching suggestions." : "Loading suggestions…";
     skillMatches.hidden = !matches.length;
-    skillMatches.replaceChildren(...matches.map(({ name, description }, index) => {
-      const option = element("div", "skill-option");
-      option.id = `skill-option-${index}`;
-      option.dataset.skillIndex = String(index);
-      option.setAttribute("role", "option");
-      const title = element("span", "skill-name");
-      const label = `${mention.marker}${name}`;
-      if (query) {
-        const start = name.toLowerCase().indexOf(query) + 1;
-        const end = start + query.length;
-        title.append(label.slice(0, start), element("span", "skill-match", label.slice(start, end)), label.slice(end));
-      } else {
-        title.textContent = label;
-      }
-      option.append(title, element("small", "skill-description", description));
-      return option;
-    }));
+    skillMatches.replaceChildren(...groups);
     skillSuggestions.hidden = false;
     highlightSkill(matches.length ? 0 : -1);
-    skillMatches.scrollTop = 0;
+    get("skill-options").scrollTop = 0;
     renderSkillTokens();
   }
 
@@ -238,9 +287,15 @@
     const skill = skillMenu?.matches[index];
     const mention = skillMention();
     if (!skill || !mention || skillMenu.start !== mention.start) return;
+    if (skill.expand) {
+      skillMenu.expanded = true;
+      showSkillSuggestions(mention);
+      highlightSkill(index, true);
+      return;
+    }
     closeSkillSuggestions();
     const existingSpace = /[ \t]/.test(question.value.charAt(mention.end));
-    question.setRangeText(`${mention.marker}${skill.name}${existingSpace ? "" : " "}`, mention.start, mention.end, "end");
+    question.setRangeText(`${skill.marker}${skill.name}${existingSpace ? "" : " "}`, mention.start, mention.end, "end");
     if (existingSpace) {
       const next = question.selectionEnd + 1;
       question.setSelectionRange(next, next);
@@ -809,6 +864,37 @@
     scroll();
   }
 
+  function renderTabs() {
+    const signature = JSON.stringify([state.conversation, state.tabs]);
+    if (signature === tabSignature) return;
+    tabSignature = signature;
+    const bar = get("chat-tabs");
+    const items = state.tabs.map(tab => {
+      const item = element("div", "chat-tab");
+      const selected = tab.id === state.conversation;
+      item.classList.toggle("selected", selected);
+      const button = element("button", "tab-label", tab.title);
+      button.type = "button";
+      button.title = tab.title;
+      button.setAttribute("aria-pressed", String(selected));
+      button.addEventListener("click", () => send("select-tab", { id: tab.id }));
+      const close = element("button", "tab-close", "×");
+      close.type = "button";
+      close.disabled = tab.busy;
+      close.title = tab.busy ? "Stop response to close tab" : `Close tab: ${tab.title}`;
+      close.setAttribute("aria-label", close.title);
+      close.addEventListener("click", () => send("close-tab", { id: tab.id }));
+      item.append(button, close);
+      return item;
+    });
+    bar.replaceChildren(...items);
+    bar.querySelector(".selected")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    for (const id of Object.keys(drafts)) {
+      if (!state.tabs.some(tab => tab.id === id)) delete drafts[id];
+    }
+    vscode.setState({ drafts });
+  }
+
   function render(incoming) {
     const changed = state?.conversation !== incoming.conversation;
     const modelChanged = state?.selected !== incoming.selected;
@@ -816,8 +902,11 @@
     const wasEditing = state?.editing;
     const previousTurns = state?.turns;
     state = incoming;
+    renderTabs();
     if (changed) {
-      if (draft.conversation !== state.conversation) draft = {};
+      draft = drafts[state.conversation] ?? {};
+      notice.textContent = "";
+      requestWorkspaceSkills();
       question.value = state.editing ? draft.question ?? "" : draft.beforeEdit ?? draft.question ?? "";
     }
     if (typeof state.draft === "string") {
@@ -840,8 +929,6 @@
     get("model-label").textContent = selected?.label ?? "Choose a model";
     model.title = selected?.label ?? "";
     model.setAttribute("aria-label", selected ? "Chat model: " + selected.label : "Chat model");
-    get("title").textContent = state.title ?? "New conversation";
-    get("title").title = state.title ?? "New conversation";
     get("empty").hidden = Boolean(state.turns.length);
     question.placeholder = state.turns.length ? "Add a follow-up" : "Ask about your code…";
     get("welcome").textContent = configured ? "What are you working on?" : "Connect a model";
@@ -856,32 +943,48 @@
     get("editing").hidden = !state.editing;
     get("send").title = state.editing ? "Resend edited message (Enter)" : "Send message (Enter)";
     get("send").setAttribute("aria-label", state.editing ? "Resend edited message" : "Send message");
-    for (const id of ["history", "new", "options", "attach", "detach", "cancel-edit"]) get(id).disabled = state.busy;
+    for (const button of get("overflow").children) {
+      button.setAttribute("aria-pressed", String(button.dataset.value === state.overflow));
+      button.disabled = state.busy;
+    }
+    for (const id of ["options", "attach", "detach", "cancel-edit"]) get(id).disabled = state.busy;
     get("options").disabled ||= !state.title;
-    get("history").disabled ||= !state.hasHistory;
+    get("history").disabled = !state.hasHistory;
     model.disabled = !configured || state.busy;
     if (model.disabled || changed) closeModelOptions();
     else if (!modelOptions.hidden) renderModelOptions();
-    question.disabled = !configured || (state.busy && !state.activeTurn);
+    question.disabled = false;
+    get("yolo-status").hidden = !state.autoApprove;
     if (question.disabled || changed || state.accepted || typeof state.draft === "string") closeSkillSuggestions();
     else renderSkillTokens();
     if (changed || !state.selected) showContext(false);
     contextToggle.hidden = !state.selected;
     if (changed || modelChanged || state.contextUsage) renderContext(state.contextUsage, true);
     requestContext();
-    get("send").hidden = state.busy;
-    get("send").disabled = !configured || state.busy;
+    updateSendButton();
     get("stop").hidden = !state.busy;
     if (state.accepted || typeof state.draft === "string"
       || (wasBusy && !state.busy && !document.activeElement?.closest(".tool"))) question.focus();
   }
 
   window.addEventListener("message", ({ data }) => {
+    if (data.type === "chat-action" && state?.conversation === data.conversation && question.value === data.question) {
+      question.value = "";
+      keepDraft();
+      closeSkillSuggestions();
+    }
+    if (data.type === "accepted-draft") {
+      const previous = drafts[data.conversation];
+      drafts[data.conversation] = { conversation: data.conversation, question: previous?.beforeEdit ?? "" };
+      vscode.setState({ drafts });
+    }
     if (data.type === "state") render(data);
     if (data.type === "workspace-skills" && data.request === skillRequest) {
+      commandNames = new Set(data.commands.map(command => command.name));
       skillNames = new Set(data.skills.map(skill => skill.name));
       if (data.request === skillMenu?.request) {
         skillMenu.skills = data.skills;
+        skillMenu.commands = data.commands;
         updateSkillSuggestions();
       } else {
         renderSkillTokens();
@@ -908,7 +1011,7 @@
     if (data.type === "notice") {
       notice.textContent = data.text;
       notice.classList.toggle("status", Boolean(data.warning));
-      get("send").disabled = !state?.selected || state.busy;
+      updateSendButton();
     }
   });
 
@@ -980,7 +1083,7 @@
         highlightSkill((start + delta + count) % count, true);
         return;
       }
-      if (skillMenu.selected >= 0 && (event.key === "Enter" || event.key === "Tab")) {
+      if (!(event.key === "Enter" && immediateCommand()) && skillMenu.selected >= 0 && (event.key === "Enter" || event.key === "Tab")) {
         event.preventDefault();
         if (!event.repeat) insertSkill(skillMenu.selected);
         return;
@@ -989,6 +1092,10 @@
     if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (!event.repeat) submit();
+  });
+  get("overflow").addEventListener("click", event => {
+    const button = event.target.closest("button[data-value]");
+    if (button && button.dataset.value !== state.overflow) send("overflow", { value: button.dataset.value });
   });
   for (const id of ["configure", "history", "new", "options", "attach", "detach", "stop", "earlier", "cancel-edit"]) {
     get(id).addEventListener("click", () => { notice.textContent = ""; send(id); });
@@ -1031,5 +1138,4 @@
     if (!modelPicker.contains(event.target)) closeModelOptions();
   });
   send("ready");
-  requestWorkspaceSkills();
 })();

@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.2.20",
+  "version": "0.2.27",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,
@@ -186,6 +186,12 @@
           "default": false,
           "scope": "application",
           "description": "Include .prophet/rules.md from the selected trusted workspace folder in chat requests."
+        },
+        "prophet.agent.autoApproveTerminal": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Run terminal commands without an approval prompt in conversations that inherit the default permission."
         },
         "prophet.agent.maxModelRequestsPerTurn": {
           "type": "integer",

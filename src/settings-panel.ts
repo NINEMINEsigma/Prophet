@@ -8,6 +8,7 @@ import { uriFor } from "./agent/tools";
 import { discoverWorkspaceSkills } from "./agent/workspace-skills";
 import type { ModelManager, ModelTestResult } from "./model-manager";
 import { asObject, modelDraft, protocols, type Model } from "./models";
+import type { TerminalApproval } from "./terminal-approval";
 import type { Store } from "./store";
 
 const revision = (model: Model) => createHash("sha256").update(JSON.stringify(model)).digest("hex");
@@ -33,7 +34,7 @@ export class SettingsPanel implements vscode.Disposable {
   private operation?: ModelOperation;
 
   constructor(private readonly extensionUri: vscode.Uri, private readonly models: ModelManager,
-    private readonly store: Store) {}
+    private readonly store: Store, readonly terminalApproval: TerminalApproval, private readonly refreshChat: () => void) {}
 
   show(page: Page = "general", { add = false, turn }: { add?: boolean; turn?: string } = {}) {
     this.view = { page, turn };
@@ -107,6 +108,7 @@ export class SettingsPanel implements vscode.Disposable {
     void this.panel.webview.postMessage({
       type: "settings-state",
       values: {
+        "agent.autoApproveTerminal": this.terminalApproval.automatic,
         "agent.maxModelRequestsPerTurn": config.get("agent.maxModelRequestsPerTurn", defaultMaxModelRequestsPerTurn),
         "inline.enabled": config.get("inline.enabled", false),
         "provider.requestTimeoutSeconds": config.get("provider.requestTimeoutSeconds", 3600),
@@ -135,6 +137,11 @@ export class SettingsPanel implements vscode.Disposable {
       case "provider.detailedLogging":
         if (typeof value !== "boolean") throw new Error("请选择开启或关闭。");
         this.models.setDetailedLogging(value);
+        return;
+      case "agent.autoApproveTerminal":
+        if (typeof value !== "boolean") throw new Error("Expected a boolean setting.");
+        await this.terminalApproval.setAutomatic(value);
+        this.refreshChat();
         return;
       case "inline.enabled":
       case "useWorkspaceRules":

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { activeFolder, agentPrompt, editorContext } from "./agent/prompt";
-import { runAgent, type AgentTrace } from "./agent/run";
+import { runAgent, type AgentTrace, type SummaryCache } from "./agent/run";
 import { inFolder, uriFor, WorkspaceTools } from "./agent/tools";
 import { workspacePromptInstructions, type WorkspacePrompts } from "./agent/workspace-prompts";
 import { discoverWorkspaceSkills, workspaceSkillInstructions } from "./agent/workspace-skills";
@@ -12,6 +12,7 @@ import type { Usage } from "./provider";
 import { activeReviewUri } from "./review-editor";
 import type { ChangeReview } from "./review";
 import type { SettingsPanel } from "./settings-panel";
+import { builtinCommands, commandCatalog, expandCommand, slashInvocation } from "./slash-commands";
 import { promptText, type Attachment, type Store, type Turn, type TurnTarget } from "./store";
 
 const pageSize = 20;
@@ -22,7 +23,11 @@ function icon(shape: string) {
 }
 
 export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
-  private view?: vscode.WebviewView;
+  private sidebar?: vscode.WebviewView;
+  private readonly tabs = new Map<string, Chat>();
+  private selected?: Chat;
+
+  private get view(): vscode.WebviewView | undefined { return (this.owner ?? this).sidebar; }
   private active?: AbortController;
   private attachment?: Attachment;
   private edit?: { target: TurnTarget; attachment?: Attachment };
@@ -32,19 +37,61 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private limit = pageSize;
   private conversation: string;
   private readonly workspace: string;
+  private summaryCache?: SummaryCache;
   private busy = false;
   private disposed = false;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly store: Store, private readonly models: ModelManager,
-    private readonly review: ChangeReview, private readonly prompts: WorkspacePrompts, private readonly settings: SettingsPanel) {
+    private readonly review: ChangeReview, private readonly prompts: WorkspacePrompts, private readonly settings: SettingsPanel,
+    private readonly owner?: Chat, conversation?: string) {
     const root = vscode.workspace.workspaceFile ?? vscode.workspace.workspaceFolders?.[0]?.uri;
     this.workspace = root?.toString() ?? "no-workspace";
-    const previous = context.workspaceState.get<string>("prophet.conversation");
-    this.conversation = store.conversations(this.workspace).find(item => item.id === previous)?.id ?? randomUUID();
+    this.conversation = conversation ?? randomUUID();
+    if (!owner) {
+      const saved = context.workspaceState.get<{ ids: string[]; selected: string }>("prophet.tabs");
+      const previous = context.workspaceState.get<string>("prophet.conversation");
+      const initial = previous && store.conversations(this.workspace).some(item => item.id === previous) ? previous : this.conversation;
+      for (const id of saved?.ids.length ? saved.ids : [initial]) this.addTab(id);
+      this.selected = this.tabs.get(saved?.selected ?? initial) ?? this.tabs.values().next().value;
+    }
+  }
+
+  private addTab(id: string) {
+    const tab = new Chat(this.context, this.store, this.models, this.review, this.prompts, this.settings, this, id);
+    this.tabs.set(id, tab);
+    return tab;
+  }
+
+  private openTab(id: string) {
+    const root = this.owner ?? this;
+    root.selected = root.tabs.get(id) ?? root.addTab(id);
+    root.saveTabs();
+    root.refreshAll();
+  }
+
+  private closeTab(id: string) {
+    const root = this.owner ?? this;
+    const tab = root.tabs.get(id);
+    if (!tab || tab.busy) return;
+    const ids = [...root.tabs.keys()];
+    const next = ids[ids.indexOf(id) + 1] ?? ids[ids.indexOf(id) - 1];
+    tab.dispose();
+    root.tabs.delete(id);
+    if (root.selected === tab) root.selected = root.tabs.get(next) ?? root.addTab(randomUUID());
+    root.saveTabs();
+    root.refreshAll();
+  }
+
+  private saveTabs() {
+    void this.context.workspaceState.update("prophet.tabs", { ids: [...this.tabs.keys()], selected: this.selected?.conversation });
+  }
+
+  refreshAll() {
+    this.selected?.refresh();
   }
 
   resolveWebviewView(view: vscode.WebviewView) {
-    this.view = view;
+    this.sidebar = view;
     const media = vscode.Uri.joinPath(this.context.extensionUri, "media");
     const markdownAssets = vscode.Uri.joinPath(this.context.extensionUri, "node_modules", "markdown-it", "dist", "browser");
     const style = view.webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
@@ -64,9 +111,9 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         </head>
         <body>
           <header class="chat-header">
-            <h1 id="title">New conversation</h1>
+            <div id="chat-tabs" aria-label="Open conversations" role="group"></div>
             <nav aria-label="Conversation actions">
-              <button type="button" id="new" class="icon" title="New conversation" aria-label="New conversation">
+              <button type="button" id="new" class="icon" title="New conversation tab" aria-label="New conversation tab">
                 ${icon('<path d="M8 3v10M3 8h10"/>')}
               </button>
               <button type="button" id="history" class="icon" title="Conversation history" aria-label="Conversation history">
@@ -107,6 +154,13 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
               <dt class="context-tools">Tool definitions</dt><dd id="context-tools"></dd>
               <dt class="context-conversation">Conversation</dt><dd id="context-conversation"></dd>
             </dl>
+            <fieldset class="overflow-policy">
+              <legend>Context overflow</legend>
+              <div id="overflow">
+                <button type="button" data-value="window" aria-pressed="false">Sliding window</button>
+                <button type="button" data-value="summary" aria-pressed="false">Conversation summary</button>
+              </div>
+            </fieldset>
             <p id="context-note" role="status" hidden></p>
           </section>
           <section id="pending-review" aria-labelledby="pending-review-label" hidden>
@@ -149,6 +203,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
               </div>
             </div>
             <div class="composer-toolbar">
+              <span id="yolo-status" class="status" title="Terminal commands run without approval in this chat" hidden>YOLO</span>
               <div id="model-picker" class="model-picker">
                 <button type="button" id="model" aria-label="Chat model" aria-haspopup="listbox"
                   aria-controls="model-options" aria-expanded="false" disabled>
@@ -179,22 +234,27 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         </body>
       </html>`;
     const messages = view.webview.onDidReceiveMessage((value: unknown) => {
-      void this.receive(value).catch(error => this.notice(error));
+      const tab = this.selected;
+      const message = asObject(value);
+      if (tab && (message.type === "ready" || message.conversation === tab.conversation)) {
+        void tab.receive(message).catch(error => tab.notice(error));
+      }
     });
-    const trust = vscode.workspace.onDidGrantWorkspaceTrust(() => this.refresh());
-    const folders = vscode.workspace.onDidChangeWorkspaceFolders(() => this.refresh());
-    const pending = this.review.onDidChangePending(() => this.postPending());
+    const trust = vscode.workspace.onDidGrantWorkspaceTrust(() => this.refreshAll());
+    const folders = vscode.workspace.onDidChangeWorkspaceFolders(() => this.refreshAll());
+    const pending = this.review.onDidChangePending(() => this.selected?.postPending());
     const disposal = view.onDidDispose(() => {
       messages.dispose();
       trust.dispose();
       folders.dispose();
       pending.dispose();
       disposal.dispose();
-      if (this.view === view) this.view = undefined;
+      if (this.sidebar === view) this.sidebar = undefined;
     });
   }
 
   dispose() {
+    for (const tab of this.tabs.values()) tab.dispose();
     this.disposed = true;
     this.active?.abort();
   }
@@ -204,9 +264,20 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     this.contextVersion++;
     const conversations = this.store.conversations(this.workspace);
     const current = conversations.find(item => item.id === this.conversation);
+    const root = this.owner ?? this;
+    if (root.selected !== this) {
+      if (accepted) void this.view.webview.postMessage({ type: "accepted-draft", conversation: this.conversation });
+      root.refreshAll();
+      return;
+    }
+    const titles = new Map(conversations.map(item => [item.id, item.title]));
+    const tabs = [...root.tabs.values()].map(tab => ({
+      id: tab.conversation, title: titles.get(tab.conversation) ?? "New conversation", busy: tab.busy,
+    }));
     const models = this.store.models().map(({ id, label }) => ({ id, label }));
     this.post({
-      type: "state", models, selected: this.models.selected("chat")?.id,
+      type: "state", models, tabs, autoApprove: this.autoApproveTerminal(),
+      immediateCommands: builtinCommands.filter(item => item.immediate).map(item => item.name), overflow: this.overflow(), selected: this.models.selected("chat")?.id,
       conversation: this.conversation, title: current?.title, busy: this.busy, accepted, hasHistory: conversations.length > 0,
       attachment: this.attachment?.label, activeTurn: this.activeTurn, contextUsage: this.activeContext, draft,
       editing: this.edit?.target.id,
@@ -215,7 +286,8 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     });
   }
 
-  async attachSelection() {
+  async attachSelection(): Promise<void> {
+    if (this.selected) return this.selected.attachSelection();
     if (this.busy) throw new Error("Stop the current response before attaching a selection.");
     if (!vscode.workspace.isTrusted) throw new Error("Attaching a selection requires a trusted workspace.");
     const reviewUri = activeReviewUri();
@@ -229,7 +301,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   private post(message: unknown) {
-    if (!this.disposed && this.view) void this.view.webview.postMessage(message);
+    if (!this.disposed && this.owner?.selected === this && this.view) void this.view.webview.postMessage(message);
   }
 
   private postPending() {
@@ -244,15 +316,22 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const message = asObject(value);
     if (this.disposed) return;
     switch (message.type) {
+      case "send": if (typeof message.question === "string") await this.send(message.question); return;
+      case "new": this.openTab(randomUUID()); return;
+      case "select-tab": if (typeof message.id === "string" && this.owner?.tabs.has(message.id)) this.openTab(message.id); return;
+      case "close-tab": if (typeof message.id === "string") this.closeTab(message.id); return;
+      case "history": await this.history(); return;
       case "ready": this.refresh(); this.postPending(); return;
       case "workspace-skills": {
         const { request } = message;
         if (typeof request !== "number" || !Number.isSafeInteger(request)) return;
         const view = this.view;
         const folder = activeFolder();
-        const catalog = folder && vscode.workspace.isTrusted ? await discoverWorkspaceSkills(folder) : undefined;
+        const [catalog, commands] = await Promise.all([
+          folder && vscode.workspace.isTrusted ? discoverWorkspaceSkills(folder) : undefined, commandCatalog(folder),
+        ]);
         if (this.view === view) {
-          this.post({ type: "workspace-skills", request,
+          this.post({ type: "workspace-skills", request, commands,
             skills: catalog?.skills.map(({ name, description }) => ({ name, description })) ?? [] });
         }
         return;
@@ -296,8 +375,12 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     }
     if (this.busy) return;
     switch (message.type) {
-      case "new": await this.switchConversation(randomUUID()); break;
-      case "history": await this.history(); break;
+      case "overflow":
+        if (message.value === "summary" || message.value === "window") {
+          await this.context.workspaceState.update(`prophet.overflow.${this.conversation}`, message.value);
+          this.refresh();
+        }
+        break;
       case "earlier": this.limit += pageSize; this.refresh(); break;
       case "options": await this.options(); break;
       case "attach": await this.attachSelection(); break;
@@ -315,7 +398,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         this.refresh();
       } break;
       case "model": if (typeof message.id === "string") this.models.select("chat", message.id); break;
-      case "send": if (typeof message.question === "string") await this.send(message.question); break;
     }
   }
 
@@ -359,16 +441,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     throw new Error(`File not found in this workspace: ${path}`);
   }
 
-  private async switchConversation(id: string) {
-    if (this.busy) return;
-    this.conversation = id;
-    this.limit = pageSize;
-    this.attachment = undefined;
-    this.edit = undefined;
-    await this.context.workspaceState.update("prophet.conversation", id);
-    this.refresh();
-  }
-
   private editTurn(target: TurnTarget) {
     const turns = this.store.turns(this.conversation);
     const turn = turns.find(item => item.id === target.id);
@@ -401,6 +473,15 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     }
   }
 
+  private autoApproveTerminal() {
+    return this.context.workspaceState.get<boolean>(`prophet.autoApproveTerminal.${this.conversation}`)
+      ?? this.settings.terminalApproval.automatic;
+  }
+
+  private overflow() {
+    return this.context.workspaceState.get<"window" | "summary">(`prophet.overflow.${this.conversation}`, "summary");
+  }
+
   private async history() {
     const items = this.store.conversations(this.workspace);
     if (!items.length) return;
@@ -408,7 +489,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       id: item.id, label: item.title,
       description: new Date(item.updated).toLocaleString(),
     })), { title: "Prophet Chat History", placeHolder: "Search conversations in this workspace", matchOnDescription: true });
-    if (choice) await this.switchConversation(choice.id);
+    if (choice) this.openTab(choice.id);
   }
 
   private async options() {
@@ -435,7 +516,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       if (await vscode.window.showWarningMessage(`Delete “${item.title}” and its chat usage records?`, { modal: true }, "Delete")) {
         if (this.busy || this.conversation !== id) return;
         this.store.deleteConversation(this.workspace, id);
-        await this.switchConversation(randomUUID());
+        this.closeTab(id);
       }
     }
     this.refresh();
@@ -463,20 +544,20 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
 
   private async requestPrompts(question: string, attachment: Attachment | undefined, folder?: vscode.WorkspaceFolder) {
     const workspace = folder && vscode.workspace.isTrusted ? folder : undefined;
-    const [prompts, catalog, customPrompt] = await Promise.all([
+    const [prompts, catalog, customPrompt, expanded] = await Promise.all([
       workspace && this.prompts.get(workspace),
       workspace && discoverWorkspaceSkills(workspace),
-      this.systemPrompt(workspace),
+      this.systemPrompt(workspace), expandCommand(question, workspace),
     ]);
     const skills = catalog?.skills ?? [];
-    const skillPrompt = workspace && await workspaceSkillInstructions(workspace, skills, question);
+    const skillPrompt = workspace && await workspaceSkillInstructions(workspace, skills, expanded);
     const system = [prompts?.system ?? agentPrompt(false), prompts && workspacePromptInstructions, skillPrompt, customPrompt]
       .filter(Boolean).join("\n\n");
     const review = workspace ? this.review.activeSelection() : undefined;
     const metadata = workspace ? editorContext(workspace, review ? review.range.active.line + 1 : undefined) : undefined;
-    const input = promptText(question, attachment) + (metadata ? `\n\nIDE context metadata:\n${metadata}` : "");
+    const input = promptText(expanded, attachment) + (metadata ? `\n\nIDE context metadata:\n${metadata}` : "");
     const definitions = skills.length ? prompts?.tools : prompts?.tools.filter(tool => tool.name !== "load_skill");
-    return { system, input, definitions, skills };
+    return { system, input, definitions, skills, summaryPrompt: prompts?.summary };
   }
 
   private async updateContext(request: number, question: string) {
@@ -499,6 +580,29 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
 
   private async send(raw: string) {
     const question = raw;
+    const invocation = slashInvocation(question);
+    const builtin = builtinCommands.find(command => command.name === invocation?.name);
+    if (builtin && invocation?.args) throw new Error(`/${builtin.name} takes no arguments.`);
+    if (builtin?.immediate) {
+      if (this.edit) throw new Error("Finish editing the message before running a chat action.");
+      this.post({ type: "chat-action", conversation: this.conversation, question });
+      if (builtin.name === "yolo") {
+        const enabled = !this.autoApproveTerminal();
+        await this.context.workspaceState.update(`prophet.autoApproveTerminal.${this.conversation}`, enabled);
+        this.refresh();
+        this.post({ type: "notice", warning: true, text: enabled
+          ? "YOLO on. Terminal commands in this chat run without approval."
+          : "YOLO off. Terminal commands in this chat require approval." });
+      } else if (builtin.name === "new") this.openTab(randomUUID());
+      else if (builtin.name === "history") await this.history();
+      else this.settings.show();
+      return;
+    }
+    if (this.busy) return;
+    const summarizeNow = builtin?.name === "summarize";
+    if (summarizeNow && !this.store.history(this.conversation, false, this.edit?.target.id).length) {
+      throw new Error("Send a message before summarizing this conversation.");
+    }
     if (!question.trim()) throw new Error("Enter a message.");
     const model = this.models.selected("chat");
     if (!model) throw new Error("Add a model to start chatting.");
@@ -539,14 +643,14 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           modal: true, detail: "The reply and all later messages will be replaced by the new conversation from this point.",
         }, action) !== action) return;
       }
-      const [{ system, input, definitions, skills }, secret] = await Promise.all([
+      const [{ system, input, definitions, skills, summaryPrompt }, secret] = await Promise.all([
         this.requestPrompts(question, attachment, folder), this.models.secret(model),
       ]);
       abort.signal.throwIfAborted();
-      const tools = folder && definitions ? new WorkspaceTools(folder, abort.signal, this.review, definitions, skills) : undefined;
+      const tools = folder && definitions ? new WorkspaceTools(folder, abort.signal, this.review, definitions, skills, () => this.autoApproveTerminal()) : undefined;
       const agent: AgentTrace = { input, messages: [], activity: [] };
       if (tools) trace = agent;
-      requireContext([{ role: "user", content: input }], system, model.contextWindow, tools?.definitions);
+      if (!summarizeNow) requireContext([{ role: "user", content: input }], system, model.contextWindow, tools?.definitions);
       abort.signal.throwIfAborted();
       const startedTurn = this.store.beginTurn(this.workspace, conversation, question, attachment, model, { trace, replace: edit });
       turn = startedTurn.id;
@@ -554,9 +658,14 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       this.attachment = this.edit?.attachment;
       this.edit = undefined;
       this.refresh(true);
-      void this.context.workspaceState.update("prophet.conversation", conversation).then(undefined, error => this.notice(error));
+      this.owner?.saveTabs();
       const result = await runAgent(model, secret, startedTurn.history, system, agent, tools, {
-        ...providerTimeouts(), sessionId: conversation,
+        ...providerTimeouts(), sessionId: conversation, summaryPrompt, summarizeNow, summarize: this.overflow() === "summary",
+        summaryCache: this.summaryCache, onCache: cache => { this.summaryCache = cache; },
+        onSummary: () => {
+          omitted = "Earlier context was summarized. Full history is saved.";
+          this.post({ type: "notice", text: omitted });
+        },
         maxModelRequestsPerTurn: vscode.workspace.getConfiguration("prophet").get<number>("agent.maxModelRequestsPerTurn"),
         signal: abort.signal, callLog: this.models.callLog("chat", turn),
         onContext: usage => {
@@ -605,7 +714,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       this.activeTurn = undefined;
       this.activeContext = undefined;
       this.busy = false;
-      this.refresh();
+      (this.owner ?? this).refreshAll();
     }
   }
 }

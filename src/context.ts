@@ -73,8 +73,9 @@ function contextPlan(
 
 export function previewContext(
   history: readonly Message[], prompt: Message, system: string, window: number | undefined, tools?: readonly ToolDefinition[],
+  continuation: readonly Message[] = [],
 ): ContextUsage {
-  return contextPlan(history, [prompt], system, window, tools).usage;
+  return contextPlan(history, [prompt, ...continuation], system, window, tools).usage;
 }
 
 export function conversationContext(

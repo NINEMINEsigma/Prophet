@@ -2,19 +2,21 @@ import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { asObject } from "../models";
 import type { ToolDefinition } from "../provider-tools";
+import { defaultSummaryPrompt } from "./summary-prompt";
 import { agentPrompt } from "./prompt";
 import { inFolder, workspaceToolDefinitions } from "./tools";
 
 type AgentPrompts = {
   system: string;
+  summary: string;
   tools: readonly ToolDefinition[];
 };
 
-const defaultPrompts: AgentPrompts = { system: agentPrompt(true), tools: workspaceToolDefinitions };
+const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, tools: workspaceToolDefinitions };
 const fs = vscode.workspace.fs;
 
 export const workspacePromptInstructions = [
-  "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
+  "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. The conversation summary prompt is .prophet/system/summary.md. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
   "When the user asks to change a workspace prompt, read the corresponding Markdown file and edit it with workspace tools. In a tool prompt, keep the parameter headings tied to the tool's existing argument names.",
   "After editing, ask the user to save any unsaved changes and run Prophet: Refresh Workspace Prompts from the VS Code Command Palette with an editor from that workspace folder active. The refreshed prompts take effect on subsequent requests.",
 ].join("\n\n");
@@ -40,7 +42,10 @@ function toolMarkdown(tool: ToolDefinition) {
 }
 
 const promptTemplates = [
-  { directory: "system", files: [{ filename: "agent.md", content: defaultPrompts.system }] },
+  { directory: "system", files: [
+    { filename: "agent.md", content: defaultPrompts.system },
+    { filename: "summary.md", content: defaultPrompts.summary },
+  ] },
   { directory: "tools", files: workspaceToolDefinitions.map(tool => ({
     filename: `${tool.name}.md`, content: toolMarkdown(tool),
   })) },
@@ -115,20 +120,21 @@ async function load(folder: vscode.WorkspaceFolder): Promise<AgentPrompts> {
   const info = await statIfExists(root);
   if (!info) return defaultPrompts;
   if (!(info.type & vscode.FileType.Directory)) throw new Error("Expected .prophet to be a directory.");
-  const [system, tools] = await Promise.all([
+  const [system, summary, tools] = await Promise.all([
     readPrompt(folder, root, "system", "agent.md"),
+    readPrompt(folder, root, "system", "summary.md"),
     Promise.all(workspaceToolDefinitions.map(async tool => {
       const source = await readPrompt(folder, root, "tools", `${tool.name}.md`);
       return source ? toolWithPrompt(tool, source) : tool;
     })),
   ]);
-  return { system: system || defaultPrompts.system, tools };
+  return { system: system || defaultPrompts.system, summary: summary || defaultPrompts.summary, tools };
 }
 
 export class WorkspacePrompts implements vscode.Disposable {
   private readonly snapshots = new Map<string, Promise<AgentPrompts>>();
   private readonly promptDeletes = vscode.workspace.createFileSystemWatcher(
-    "**/.prophet/{system,tools,system/agent.md,tools/*.md}", true, true,
+    "**/.prophet/{system,tools,system/agent.md,system/summary.md,tools/*.md}", true, true,
   );
 
   constructor() {

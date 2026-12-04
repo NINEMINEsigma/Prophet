@@ -1,4 +1,6 @@
-import { conversationContext, type ContextUsage } from "../context";
+import { defaultSummaryPrompt } from "./summary-prompt";
+import { createHash } from "node:crypto";
+import { conversationContext, previewContext, type ContextUsage } from "../context";
 import type { Credentials, ModelDraft } from "../models";
 import { generate, type Generation, type Message, type Usage } from "../provider";
 import type { ToolCall, ToolDefinition } from "../provider-tools";
@@ -46,10 +48,56 @@ function toolTitle(call: ToolCall): string {
   } catch { return ""; }
 }
 
+export type SummaryCache = { count: number; digest: string; text: string };
+
+function prefixDigest(messages: readonly Message[], count: number, summaryPrompt: string) {
+  const hash = createHash("sha256").update(JSON.stringify(summaryPrompt)).update("\n");
+  for (let i = 0; i < count; i++) hash.update(JSON.stringify(messages[i])).update("\n");
+  return hash.digest("hex");
+}
+
+async function summarizeMessages(messages: readonly Message[], previous: string, model: ModelDraft, secret: Credentials,
+  summaryInstructions: string, generation: () => Generation, record: (usage: Usage) => void) {
+  const window = model.contextWindow ?? 8192;
+  const maxOutput = Math.min(model.maxOutput ?? 2048, 2048, Math.max(1, Math.floor(window / 12)));
+  const parameters = { ...model.parameters };
+  for (const key of ["max_tokens", "max_output_tokens", "max_completion_tokens", "thinking", "reasoning", "reasoning_effort"]) delete parameters[key];
+  const compactModel = { ...model, maxOutput, parameters, thinkingBudget: undefined, reasoningEffort: undefined };
+  const transcript = messages.map(message => JSON.stringify({ role: message.role, content: message.content,
+    ...(message.role === "assistant" && { calls: message.calls }), ...(message.role === "tool" && { callId: message.callId }) })).join("\n");
+  let offset = 0;
+  while (offset < transcript.length) {
+    const prefix = `Previous summary:\n${previous}\nTranscript fragment:\n`;
+    let low = 0;
+    let high = Math.min(transcript.length - offset, window * 4);
+    while (low < high) {
+      const size = Math.ceil((low + high) / 2);
+      const prompt = { role: "user" as const, content: prefix + transcript.slice(offset, offset + size) };
+      const estimate = previewContext([], prompt, summaryInstructions, window);
+      if (estimate.system + estimate.conversation + maxOutput <= window * 0.9) low = size;
+      else high = size - 1;
+    }
+    if (!low) throw new Error("The context window is too small to generate a conversation summary.");
+    const result = await generate(compactModel, secret, [{ role: "user", content: prefix + transcript.slice(offset, offset + low) }],
+      summaryInstructions, generation());
+    record(result.usage);
+    previous = result.text.trim();
+    if (!previous) throw new Error("The model returned an empty conversation summary.");
+    offset += low;
+  }
+  return previous;
+}
+
 export async function runAgent(
   model: ModelDraft, secret: Credentials, history: readonly Message[], system: string, trace: AgentTrace,
   tools: Tools | undefined, options: Generation & {
     readonly maxModelRequestsPerTurn?: number;
+    readonly summarize?: boolean;
+    readonly summarizeNow?: boolean;
+    readonly summaryPrompt?: string;
+    readonly summaryCache?: SummaryCache;
+    readonly onCache?: (cache: SummaryCache) => void;
+    readonly onSummary?: () => void;
     readonly onActivity: () => void;
     readonly onOmitted: (turns: number) => void;
     readonly onContext?: (usage: ContextUsage) => void;
@@ -59,16 +107,65 @@ export async function runAgent(
   if (!isModelRequestLimit(limit)) {
     throw new Error("Set prophet.agent.maxModelRequestsPerTurn to a non-negative whole number.");
   }
+  const summaryPrompt = options.summaryPrompt ?? defaultSummaryPrompt;
   const started = Date.now();
   const prompt = { role: "user", content: trace.input } as const;
   let usage: Usage = {};
   let text = "";
   let omitted = 0;
-  for (let round = 0; limit === 0 || round < limit; round++) {
+  let calls = 0;
+  const generation = (): Generation => {
     options.signal?.throwIfAborted();
+    if (limit && calls >= limit) throw new Error(`The agent reached its limit of ${limit} model ${limit === 1 ? "request" : "requests"} in one turn. Change the limit in Prophet Settings → Agent.`);
     const elapsed = Date.now() - started;
     if (options.timeoutMs && elapsed >= options.timeoutMs) throw new Error("The agent reached its total request timeout.");
-    const context = conversationContext(history, prompt, system, model.contextWindow, trace.messages, tools?.definitions);
+    return { signal: options.signal, sessionId: options.sessionId, callLog: options.callLog, idleTimeoutMs: options.idleTimeoutMs,
+      timeoutMs: options.timeoutMs ? options.timeoutMs - elapsed : undefined, callIndex: ++calls };
+  };
+  const record = (counts: Usage) => {
+    usage = addUsage(usage, counts);
+    options.onUsage?.(usage);
+  };
+  if (options.summarizeNow) {
+    const summary = await summarizeMessages(history, "", model, secret, summaryPrompt, generation, record);
+    trace.messages.push({ role: "assistant", content: summary });
+    options.onCache?.({ count: history.length, digest: prefixDigest(history, history.length, summaryPrompt), text: summary });
+    options.onText?.(summary);
+    return { text: summary, usage, stopReason: undefined };
+  }
+  let covered = 0;
+  let continuationStart = 0;
+  let summary = "";
+  for (;;) {
+    let current = prompt;
+    let context;
+    for (;;) {
+      if (summary) current = { role: "user", content: `Summary of earlier conversation:\n${summary}\n\nCurrent user request:\n${prompt.content}` };
+      const remaining = history.slice(covered);
+      const continuation = trace.messages.slice(continuationStart);
+      if (options.summarize && model.contextWindow && continuation.length &&
+        previewContext([], current, system, model.contextWindow, tools?.definitions, continuation).overBudget) {
+        summary = await summarizeMessages([...remaining, ...continuation], summary, model, secret, summaryPrompt, generation, record);
+        covered = history.length;
+        continuationStart = trace.messages.length;
+        options.onSummary?.();
+        continue;
+      }
+      context = conversationContext(remaining, current, system, model.contextWindow, continuation, tools?.definitions);
+      if (!options.summarize || !context.omittedTurns) break;
+      const retained = context.messages.length - 1 - continuation.length;
+      const end = history.length - retained;
+      const cache = options.summaryCache;
+      if (!covered && cache && cache.count > 0 && cache.count <= end && cache.digest === prefixDigest(history, cache.count, summaryPrompt)) {
+        covered = cache.count;
+        summary = cache.text;
+      } else {
+        summary = await summarizeMessages(history.slice(covered, end), summary, model, secret, summaryPrompt, generation, record);
+        covered = end;
+        options.onCache?.({ count: covered, digest: prefixDigest(history, covered, summaryPrompt), text: summary });
+      }
+      options.onSummary?.();
+    }
     const { messages, omittedTurns } = context;
     options.onContext?.(context.usage);
     if (omittedTurns > omitted) {
@@ -78,9 +175,8 @@ export async function runAgent(
     let hasText = false;
     const result = await generate(model, secret, messages, system, {
       ...options,
-      timeoutMs: options.timeoutMs ? options.timeoutMs - elapsed : options.timeoutMs,
+      ...generation(),
       tools: tools?.definitions,
-      callIndex: round + 1,
       onText: delta => {
         const visible = !hasText && text ? `\n\n${delta}` : delta;
         hasText = true;
@@ -112,5 +208,4 @@ export async function runAgent(
       options.onActivity();
     }
   }
-  throw new Error(`The agent reached its limit of ${limit} model ${limit === 1 ? "request" : "requests"} in one turn. Change the limit in Prophet Settings → Agent.`);
 }

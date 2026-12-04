@@ -81,6 +81,10 @@
         <div class="settings-group">
           <h2>执行</h2>
           <div class="settings-card">
+            <label class="setting-row">
+              <span><strong>默认自动批准终端命令</strong><small>开启后，会话可以直接运行终端命令。发送 /yolo 可单独切换当前会话的权限。</small></span>
+              <input class="setting-toggle" type="checkbox" role="switch" data-setting="agent.autoApproveTerminal">
+            </label>
             <form class="setting-row">
               <label for="agent-request-limit"><strong>每轮模型请求上限</strong><small>默认 100 次。设为 0 可取消次数限制，下次发送时生效。</small></label>
               <div class="setting-actions">

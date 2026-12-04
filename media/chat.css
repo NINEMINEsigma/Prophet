@@ -73,15 +73,67 @@ button:disabled { cursor: default; opacity: .5; }
   border-bottom: 1px solid color-mix(in srgb, var(--outline) 58%, transparent);
 }
 
-#title {
+#chat-tabs {
   flex: 1;
   min-width: 0;
-  margin: 0;
-  font-size: 1em;
-  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 2px;
+}
+
+.chat-tab {
+  flex: 0 1 auto;
+  min-width: min(85px, 100%);
+  max-width: 165px;
+  display: flex;
+  align-items: center;
+  border-radius: 4px;
+  color: var(--muted);
+}
+
+.chat-tab.selected { background: var(--hover); color: var(--foreground); }
+.chat-tab button { background: transparent; color: inherit; border: 0; }
+.tab-label {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 3px 4px 6px;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: start;
+}
+.selected .tab-label { font-weight: 600; }
+.tab-close { opacity: 0; padding: 2px 5px; }
+.chat-tab:hover .tab-close, .chat-tab:focus-within .tab-close { opacity: 1; }
+.chat-tab button:focus-visible { outline-offset: -2px; }
+.chat-header nav { flex-shrink: 0; }
+
+.overflow-policy { min-width: 0; margin: 10px 0 2px; padding: 0; border: 0; }
+.overflow-policy legend { margin-bottom: 5px; padding: 0; color: var(--muted); }
+#overflow {
+  display: inline-flex;
+  max-width: 100%;
+  padding: 2px;
+  border: 1px solid var(--outline);
+  border-radius: 7px;
+  background: var(--surface);
+}
+#overflow button {
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+}
+#overflow button:hover { background: var(--hover); color: var(--foreground); }
+#overflow button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  color: var(--foreground);
+  border-color: var(--card-outline);
 }
 
 .icon, .subtle {
@@ -603,23 +655,38 @@ main {
 #skill-suggestions {
   display: flex;
   flex-direction: column;
-  bottom: calc(100% + 3px);
-  width: min(100%, 288px);
+  bottom: calc(100% + 4px);
+  width: min(100%, 300px);
+  max-height: min(360px, 58dvh);
   overflow: hidden;
-  padding: 3px;
+  padding: 0;
   border-color: var(--card-outline);
-  background: var(--vscode-editorSuggestWidget-background, var(--surface));
+  background-color: var(--vscode-editor-background, #20232a);
+  background-image: linear-gradient(var(--vscode-editorSuggestWidget-background, var(--surface)),
+    var(--vscode-editorSuggestWidget-background, var(--surface)));
 }
-#skill-options { display: flex; flex-direction: column; min-height: 0; }
-#skill-matches { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
-#skill-status, .skill-option { padding: 4px 7px; }
-#skill-status, .skill-description { color: var(--muted); }
-.skill-option { border-radius: 4px; cursor: pointer; }
-.skill-option:hover, .skill-option[aria-selected="true"], #manage-skills:hover, #manage-skills[aria-selected="true"] {
-  background: var(--vscode-list-hoverBackground, var(--hover));
+#skill-options { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.suggestion-group { padding: 5px 3px 3px; }
+.suggestion-group + .suggestion-group { border-top: 1px solid var(--outline); }
+.suggestion-heading, #skill-status {
+  padding: 2px 4px 4px;
+  font-size: .88em;
+  line-height: 1.25;
+  color: var(--muted);
 }
-.skill-option[aria-selected="true"] { box-shadow: inset 2px 0 var(--accent); }
-.skill-name { display: block; font-weight: 600; }
+.skill-option {
+  display: grid;
+  gap: 1px;
+  padding: 3px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.skill-option:hover, #manage-skills:hover { background: var(--hover); }
+.skill-option[aria-selected="true"], #manage-skills[aria-selected="true"] {
+  background: var(--vscode-quickInputList-focusBackground, var(--hover));
+  color: var(--vscode-quickInputList-focusForeground, var(--foreground));
+}
+.skill-name { font-weight: 600; line-height: 1.3; }
 .skill-match { color: var(--accent); }
 .skill-name, .skill-description {
   display: block;
@@ -627,21 +694,26 @@ main {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.skill-description, .show-more {
+  color: var(--muted);
+  font-size: .92em;
+  line-height: 1.35;
+}
+.skill-option[aria-selected="true"] .skill-description { color: inherit; opacity: .85; }
 #manage-skills {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: none;
+  width: 100%;
   min-height: 25px;
-  margin-top: 2px;
   padding: 3px 7px;
   border: 0;
-  border-radius: 4px;
-  color: var(--foreground);
+  border-top: 1px solid var(--outline);
+  color: var(--muted);
   background: transparent;
   text-align: start;
 }
-#manage-skills .glyph { width: 13px; height: 13px; color: var(--accent); }
+#manage-skills .glyph { width: 13px; height: 13px; }
 
 .model-option {
   display: flex;

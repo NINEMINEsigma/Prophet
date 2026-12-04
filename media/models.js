@@ -146,7 +146,7 @@
       label: profile?.label ?? "", model: profile?.model ?? "", notes: profile?.notes ?? "",
       endpoint: profile?.endpoint ?? "", apiKey: "", headers: "",
       reasoningEffort: profile?.reasoningEffort ?? "", thinkingBudget: profile?.thinkingBudget ?? "",
-      maxOutput: profile?.maxOutput ?? "", contextWindow: profile?.contextWindow ?? "", includeUsage: profile?.includeUsage ?? "",
+      maxOutput: profile ? profile.maxOutput ?? "" : 384000, contextWindow: profile ? profile.contextWindow ?? "" : 1024000, includeUsage: profile?.includeUsage ?? "",
       parameters: profile?.parameters ? JSON.stringify(profile.parameters, null, 2) : "",
     };
     for (const id of formFields) get(id).value = values[id];

@@ -31,7 +31,7 @@ export const workspaceToolDefinitions: readonly ToolDefinition[] = [
   definition("replace_text", "Replace one exact, unique excerpt in a workspace file using the editor. Read it first and include enough context to identify the match.",
     { path: pathProperty, old_text: string, new_text: string }, ["path", "old_text", "new_text"]),
   definition("create_file", "Create a new file in the workspace without overwriting an existing file.", { path: pathProperty, content: string }, ["path", "content"]),
-  definition("run_terminal", "Run a shell command from the workspace root after user approval. Returns the command's exit code and output. Use for builds, tests and other project commands.", { command: string }, ["command"]),
+  definition("run_terminal", "Run a shell command from the workspace root using the conversation's terminal approval setting. Returns the command's exit code and output. Use for builds, tests and other project commands.", { command: string }, ["command"]),
   definition("update_plan", "Show or update the user's working plan for a task with several steps.", { steps: { type: "array", maxItems: 12, items: {
     type: "object", required: ["title", "status"], additionalProperties: false, properties: { title: string, status: { type: "string", enum: ["pending", "in_progress", "complete"] } },
   } } }, ["steps"]),
@@ -101,7 +101,7 @@ export async function readWorkspaceFile(folder: vscode.WorkspaceFolder, uri: vsc
 export class WorkspaceTools {
   constructor(private readonly active: vscode.WorkspaceFolder, private readonly signal: AbortSignal,
     private readonly review: ChangeReview, readonly definitions: readonly ToolDefinition[],
-    private readonly skills: readonly WorkspaceSkill[] = []) {}
+    private readonly skills: readonly WorkspaceSkill[] = [], private readonly autoApproveTerminal = () => false) {}
 
   private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
     const source = new vscode.CancellationTokenSource();
@@ -259,10 +259,13 @@ export class WorkspaceTools {
       case "create_file": return this.edit(folder, args, true);
       case "run_terminal": {
         const command = required(args, "command");
-        const approval = await vscode.window.showWarningMessage("Run a Prophet terminal command?", {
-          modal: true, detail: `${folder.name}\n\n${command}`,
-        }, "Run");
-        if (approval !== "Run") throw new Error("The user declined the terminal command.");
+        if (!this.autoApproveTerminal()) {
+          const approval = await vscode.window.showWarningMessage("Run a Prophet terminal command?", {
+            modal: true, detail: `${folder.name}\n\n${command}`,
+          }, "Run");
+          if (approval !== "Run") throw new Error("The user declined the terminal command.");
+        }
+        this.signal.throwIfAborted();
         return runTerminal(folder, command, this.signal);
       }
       case "ask_user": {

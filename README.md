@@ -88,3 +88,22 @@ test/                 # 协议、SQLite 持久化与模型导入测试
 请求从 VS Code 扩展宿主发往配置的端点，流式文本和工具进度回到侧栏。Agent 将 VS Code 工具执行结果交回模型，继续生成，SQLite 在执行过程中保存会话检查点。项目参考 `local-cursor-server` 的分模式提示词、工具清单和模型执行循环，使用 VS Code 扩展 API 实现客户端工具。
 
 MIT 许可。保留 `local-cursor-server` 和上游 [cursor-byok](https://github.com/leookun/cursor-byok) 的版权声明，见 `LICENSE`。
+
+### 聊天斜杠指令
+
+在聊天输入框开头输入 `/` 可筛选指令。用方向键选中，按 Tab 或 Enter 补全，填写参数后按 Enter 发送。
+
+| 指令 | 行为 |
+| --- | --- |
+| `/summarize` | 使用当前模型和工作区摘要提示词总结已有对话，结果保存在当前会话。 |
+| `/new` | 在聊天面板中打开新会话标签。 |
+| `/history` | 打开当前工作区的会话历史。 |
+| `/settings` | 打开 Prophet 设置。 |
+
+在受信任的工作区创建 `.prophet/commands/review.md` 即可定义 `/review`。文件名可用字母、数字或连字符。Markdown 正文作为用户提示词，`$ARGUMENTS` 会替换为指令后的文本；省略占位符时，参数会追加到正文末尾。例如：
+
+```markdown
+审查 $ARGUMENTS 的修改，按严重程度列出问题，并给出对应文件和行号。
+```
+
+保存后输入 `/review src/chat.ts` 即可调用。内置指令名保留。同名的工作区技能仍可通过 `$技能名` 调用。

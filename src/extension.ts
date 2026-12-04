@@ -9,21 +9,24 @@ import { EditorFeatures } from "./editor";
 import { ModelManager } from "./model-manager";
 import { ChangeReview } from "./review";
 import { SettingsPanel } from "./settings-panel";
+import { TerminalApproval } from "./terminal-approval";
 import { Store } from "./store";
 
-export function activate(context: vscode.ExtensionContext) {
+export async function activate(context: vscode.ExtensionContext) {
   const config = vscode.workspace.getConfiguration("prophet");
   const override = config.get<string>("dataDirectory", "").trim();
   if (override && !isAbsolute(override)) {
     throw new Error("Prophet: dataDirectory requires an absolute path. Update the user setting and reload the window.");
   }
   const directory = override || context.globalStorageUri.fsPath;
+  const approval = new TerminalApproval(context.globalState);
+  await approval.restore().catch(error => { void vscode.window.showWarningMessage(String(error)); });
   const store = new Store(join(directory, "prophet.sqlite"));
   const models = new ModelManager(store, context.secrets, () => {
-    chat.refresh();
+    chat.refreshAll();
     settings.refresh();
   });
-  const settings = new SettingsPanel(context.extensionUri, models, store);
+  const settings = new SettingsPanel(context.extensionUri, models, store, approval, () => chat.refreshAll());
   const review = new ChangeReview(context.workspaceState, context.extensionUri);
   const prompts = new WorkspacePrompts();
   const chat = new Chat(context, store, models, review, prompts, settings);
@@ -60,7 +63,8 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("prophet")) settings.postSettings();
       if (event.affectsConfiguration("prophet.inline.enabled")) settings.refresh();
-      if (event.affectsConfiguration("prophet.systemPrompt") || event.affectsConfiguration("prophet.useWorkspaceRules")) chat.refresh();
+      if (event.affectsConfiguration("prophet.systemPrompt") || event.affectsConfiguration("prophet.useWorkspaceRules")
+        || event.affectsConfiguration("prophet.agent.autoApproveTerminal")) chat.refreshAll();
     }),
     register("prophet.settings", () => settings.show()),
     register("prophet.configure", () => settings.show("models")),
@@ -72,7 +76,7 @@ export function activate(context: vscode.ExtensionContext) {
         ? vscode.workspace.workspaceFolders?.find(item => item.uri.toString() === folderId) : activeFolder();
       if (!folder) throw new Error("Open a workspace folder to refresh its prompts.");
       await prompts.refresh(folder);
-      chat.refresh();
+      chat.refreshAll();
       void vscode.window.showInformationMessage(`Prophet refreshed workspace prompts for "${folder.name}".`);
     }),
     register("prophet.attachSelection", () => chat.attachSelection()),

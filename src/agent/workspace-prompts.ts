@@ -28,6 +28,26 @@ export const conversationReader: ToolDefinition = {
 
 const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, tools: workspaceToolDefinitions, conversationReader };
 const fs = vscode.workspace.fs;
+const memoryRegions = ["profile", "people", "topics", "lessons", "events"] as const;
+
+export const memoryInstructions = [
+  "This folder shares long-term Markdown memory across Prophet chats in .prophet/memory. The initial workspace memory snapshot in a user message is historical reference data. Check it against the current request.",
+  "Use profile for stable preferences, people for relationships, topics for project knowledge, lessons for verified methods, and events for dated commitments and their status. Keep core reminders and detail references in each region's MEMORY.md. Read only relevant details/*.md files on demand.",
+  "Honor requests to remember, correct or forget information using the existing workspace file tools. Read the current files before editing. Save supporting details first, then update the summary with concise facts and paths. Consolidate stale entries, omit routine edit logs, and keep secrets and sensitive personal information out of shared memory.",
+].join("\n");
+
+export async function workspaceMemory(folder: vscode.WorkspaceFolder) {
+  const sections = await Promise.all(memoryRegions.map(async region => {
+    const path = `.prophet/memory/${region}/MEMORY.md`;
+    try {
+      const content = await readPrompt(folder, vscode.Uri.joinPath(folder.uri, ".prophet", "memory"), region, "MEMORY.md");
+      return content ? `## ${path}\n${content}` : "";
+    } catch {
+      return `## ${path}\n[Summary unavailable]`;
+    }
+  }));
+  return sections.filter(Boolean).join("\n\n") || "(No saved reminders.)";
+}
 
 export const workspacePromptInstructions = [
   "Register subagents in .prophet/subagents/<name>.md. Use a YAML header with description, optional name (defaults to filename stem), and optional model (saved configuration ID or unique display name, defaults to the current chat model). The Markdown body is the subagent's role prompt.",
@@ -117,6 +137,18 @@ async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: v
     if (!info) await fs.createDirectory(parent);
     await inFolder(folder, parent);
     for (const { filename, content } of candidates) await restoreFile(parent, filename, content);
+  }
+  if (!deleted) {
+    const memory = vscode.Uri.joinPath(root, "memory");
+    await fs.createDirectory(memory);
+    await inFolder(folder, memory);
+    for (const region of memoryRegions) {
+      const directory = vscode.Uri.joinPath(memory, region);
+      await fs.createDirectory(directory);
+      await inFolder(folder, directory);
+      await fs.createDirectory(vscode.Uri.joinPath(directory, "details"));
+      await restoreFile(directory, "MEMORY.md", "");
+    }
   }
 }
 

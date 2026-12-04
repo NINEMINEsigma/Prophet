@@ -34,7 +34,10 @@ export const workspaceToolDefinitions: readonly ToolDefinition[] = [
   definition("workspace_symbols", "Find definitions using VS Code language providers. Returns workspace paths and line numbers.", { query: string }, ["query"]),
   definition("diagnostics", "Read VS Code Problems for a workspace file or folder. Returns severity, message and line number.", { path: pathProperty }),
   definition("replace_text", "Replace one exact, unique excerpt in a workspace file using the editor. Read it first and include enough context to identify the match.",
-    { path: pathProperty, old_text: string, new_text: string }, ["path", "old_text", "new_text"]),
+    { path: pathProperty,
+      old_text: { ...string, description: "Exact, unique text to replace, including whitespace. Use an empty string to replace the entire contents of an empty or whitespace-only file." },
+      new_text: { ...string, description: "Replacement text. Use an empty string to remove the matched text." },
+    }, ["path", "old_text", "new_text"]),
   definition("create_file", "Create a new file in the workspace without overwriting an existing file.", { path: pathProperty, content: string }, ["path", "content"]),
   definition("run_terminal", "Run a shell command from the workspace root using the conversation's terminal approval setting. Returns the command's exit code and output. Use for builds, tests and other project commands.", { command: string }, ["command"]),
   definition("update_plan", "Show or update the user's working plan for a task with several steps.", { steps: { type: "array", maxItems: 12, items: {
@@ -197,13 +200,14 @@ export class WorkspaceTools {
     }
 
     const document = await vscode.workspace.openTextDocument(uri);
-    const old = required(args, "old_text");
+    const old = required(args, "old_text", true);
     const replacement = required(args, "new_text", true);
     const source = document.getText();
     const newline = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-    const excerpt = old.replace(/\r\n|\r|\n/g, newline);
+    if (old === "" && source.trim() !== "") throw new Error("An empty old_text requires an empty or whitespace-only file. Read the current file and provide an exact excerpt.");
+    const excerpt = old === "" ? source : old.replace(/\r\n|\r|\n/g, newline);
     const index = source.indexOf(excerpt);
-    if (index < 0 || source.indexOf(excerpt, index + 1) >= 0) throw new Error("The exact excerpt must occur once. Read the current file and include more surrounding text if needed.");
+    if (index < 0 || (excerpt.length > 0 && source.indexOf(excerpt, index + 1) >= 0)) throw new Error("The exact excerpt must occur once. Read the current file and include more surrounding text if needed.");
     const wasDirty = document.isDirty;
     const position = document.positionAt(index);
     const end = document.positionAt(index + excerpt.length);

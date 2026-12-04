@@ -262,6 +262,14 @@ export class Store {
     this.db.prepare("DELETE FROM turns WHERE conversation = ? AND sequence >= ?").run(conversation, sequence);
   }
 
+  hasWorkspaceMemory(conversation: string, folder: string, before?: string) {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM turns WHERE conversation = ? AND status IN ('complete', 'failed')
+        AND (? IS NULL OR sequence < (SELECT sequence FROM turns WHERE conversation = ? AND id = ?))
+        AND json_extract(agent, '$.memoryFolder') = ? LIMIT 1
+    `).get(conversation, before ?? null, conversation, before ?? null, folder));
+  }
+
   history(conversation: string, includeTools: boolean, before?: string): Message[] {
     return this.db.prepare(`
       SELECT question, attachment, agent, answer, status FROM turns

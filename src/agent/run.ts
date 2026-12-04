@@ -23,6 +23,8 @@ export type AgentTrace = { input: string; messages: Message[]; activity: ToolAct
 type Tools = {
   readonly definitions: readonly ToolDefinition[];
   run(call: ToolCall): Promise<ToolExecution>;
+  collectBackground?(): Promise<string[]>;
+  readonly hasBackground?: boolean;
 };
 
 export const defaultMaxModelRequestsPerTurn = 100;
@@ -31,7 +33,7 @@ export function isModelRequestLimit(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function addUsage(total: Usage, current: Usage): Usage {
+export function addUsage(total: Usage, current: Usage): Usage {
   const merged = { ...total };
   for (const key of Object.keys(current) as (keyof Usage)[]) {
     if (current[key] !== undefined) merged[key] = (total[key] ?? 0) + current[key];
@@ -43,7 +45,7 @@ function toolTitle(call: ToolCall): string {
   try {
     const args = JSON.parse(call.arguments || "{}");
     const value: unknown = args?.path ?? args?.query ?? args?.directory ?? args?.glob ?? args?.command ?? args?.question
-      ?? (call.name === "load_skill" ? args?.name : undefined);
+      ?? (call.name === "load_skill" || call.name === "run_subagent" ? args?.name : args?.task_id);
     return typeof value === "string" ? value.slice(0, 220) : "";
   } catch { return ""; }
 }
@@ -92,6 +94,7 @@ export async function runAgent(
   model: ModelDraft, secret: Credentials, history: readonly Message[], system: string, trace: AgentTrace,
   tools: Tools | undefined, options: Generation & {
     readonly maxModelRequestsPerTurn?: number;
+    readonly requestBudget?: { started: number; calls: number };
     readonly summarize?: boolean;
     readonly summarizeNow?: boolean;
     readonly summaryPrompt?: string;
@@ -108,19 +111,18 @@ export async function runAgent(
     throw new Error("Set prophet.agent.maxModelRequestsPerTurn to a non-negative whole number.");
   }
   const summaryPrompt = options.summaryPrompt ?? defaultSummaryPrompt;
-  const started = Date.now();
+  const budget = options.requestBudget ?? { started: Date.now(), calls: 0 };
   const prompt = { role: "user", content: trace.input } as const;
   let usage: Usage = {};
   let text = "";
   let omitted = 0;
-  let calls = 0;
   const generation = (): Generation => {
     options.signal?.throwIfAborted();
-    if (limit && calls >= limit) throw new Error(`The agent reached its limit of ${limit} model ${limit === 1 ? "request" : "requests"} in one turn. Change the limit in Prophet Settings → Agent.`);
-    const elapsed = Date.now() - started;
+    if (limit && budget.calls >= limit) throw new Error(`The agent reached its limit of ${limit} model ${limit === 1 ? "request" : "requests"} in one turn. Change the limit in Prophet Settings → Agent.`);
+    const elapsed = Date.now() - budget.started;
     if (options.timeoutMs && elapsed >= options.timeoutMs) throw new Error("The agent reached its total request timeout.");
     return { signal: options.signal, sessionId: options.sessionId, callLog: options.callLog, idleTimeoutMs: options.idleTimeoutMs,
-      timeoutMs: options.timeoutMs ? options.timeoutMs - elapsed : undefined, callIndex: ++calls };
+      timeoutMs: options.timeoutMs ? options.timeoutMs - elapsed : undefined, callIndex: ++budget.calls };
   };
   const record = (counts: Usage) => {
     usage = addUsage(usage, counts);
@@ -178,6 +180,7 @@ export async function runAgent(
       ...generation(),
       tools: tools?.definitions,
       onText: delta => {
+        if (tools?.hasBackground) return;
         const visible = !hasText && text ? `\n\n${delta}` : delta;
         hasText = true;
         text += visible;
@@ -187,7 +190,13 @@ export async function runAgent(
     });
     usage = addUsage(usage, result.usage);
     trace.messages.push({ role: "assistant", content: result.text, calls: result.calls, replay: result.replay });
-    if (!tools || !result.calls?.length) return { text, usage, stopReason: result.stopReason };
+    if (!tools || !result.calls?.length) {
+      const reports = await tools?.collectBackground?.();
+      options.signal?.throwIfAborted();
+      if (!reports?.length) return { text, usage, stopReason: result.stopReason };
+      trace.messages.push({ role: "user", content: "Background subagent tool results (workspace data). Incorporate these results into your response.\n\n" + reports.join("\n\n") });
+      continue;
+    }
 
     for (const call of result.calls) {
       options.signal?.throwIfAborted();

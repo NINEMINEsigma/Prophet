@@ -22,6 +22,11 @@ function definition(name: string, description: string, properties: Record<string
 }
 
 export const workspaceToolDefinitions: readonly ToolDefinition[] = [
+  definition("run_subagent", "Delegate a self-contained task to a registered subagent. Include all necessary context and use its returned findings.", {
+    name: string, task: string, mode: { type: "string", enum: ["blocking", "background"],
+      description: "Use blocking (default) when the next step needs the result. Use background to receive a task ID immediately and continue independent work. Call wait_subagent when ready to use its result." },
+  }, ["name", "task"]),
+  definition("wait_subagent", "Collect the result of a background subagent in this turn, waiting if necessary.", { task_id: string }, ["task_id"]),
   definition("list_files", "Find paths in the workspace. Start with a directory or a file glob to orient yourself.", { directory: pathProperty, glob: flag }),
   definition("search_text", "Search files for a literal string. Returns paths, line numbers and matching lines. Narrow the glob for large projects.", { query: string, glob: flag }, ["query"]),
   definition("read_file", "Read numbered lines from a UTF-8 text file, including unsaved changes in an open editor.", { path: pathProperty, start_line: integer, end_line: integer }, ["path"]),
@@ -99,9 +104,24 @@ export async function readWorkspaceFile(folder: vscode.WorkspaceFolder, uri: vsc
 }
 
 export class WorkspaceTools {
+  private readonly background = new Map<string, Promise<ToolExecution>>();
+  private nextTask = 1;
+
+  get hasBackground() { return this.background.size > 0; }
+
+  async collectBackground(): Promise<string[]> {
+    const results = await Promise.all([...this.background].map(async ([id, pending]) => {
+      const result = await pending;
+      return `${id} (${result.error ? "failed" : "complete"}):\n${limited(result.text)}`;
+    }));
+    this.background.clear();
+    return results;
+  }
+
   constructor(private readonly active: vscode.WorkspaceFolder, private readonly signal: AbortSignal,
     private readonly review: ChangeReview, readonly definitions: readonly ToolDefinition[],
-    private readonly skills: readonly WorkspaceSkill[] = [], private readonly autoApproveTerminal = () => false) {}
+    private readonly skills: readonly WorkspaceSkill[] = [], private readonly autoApproveTerminal = () => false,
+    private readonly delegate?: (name: string, task: string) => Promise<ToolExecution>) {}
 
   private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
     const source = new vscode.CancellationTokenSource();
@@ -227,6 +247,28 @@ export class WorkspaceTools {
 
   private async execute(name: string, folder: vscode.WorkspaceFolder, args: Record<string, unknown>): Promise<string | ToolExecution> {
     switch (name) {
+      case "run_subagent": {
+        if (!this.delegate || !sameUri(folder.uri, this.active.uri)) throw new Error("Subagent delegation is unavailable for this folder.");
+        const agent = required(args, "name");
+        const task = required(args, "task");
+        if (args.mode === undefined || args.mode === "blocking") return this.delegate(agent, task);
+        if (args.mode !== "background") throw new Error("Choose blocking or background mode.");
+        const id = `subagent-${this.nextTask++}`;
+        const pending = this.delegate(agent, task).catch((error: unknown): ToolExecution => ({
+          text: `${agent}: ${error instanceof Error ? error.message : String(error)}`, error: true,
+        }));
+        this.background.set(id, pending);
+        return `Started ${agent} in the background. Task ID: ${id}. Continue independent work, then call wait_subagent with this ID.`;
+      }
+      case "wait_subagent": {
+        const id = required(args, "task_id");
+        const pending = this.background.get(id);
+        if (!pending) throw new Error(`No uncollected background task "${id}" in this turn.`);
+        const result = await pending;
+        this.background.delete(id);
+        this.signal.throwIfAborted();
+        return result;
+      }
       case "list_files": {
         const { files, shortened } = await this.files(folder, args, 200);
         return `${files.map(file => file.path).join("\n") || "No matching files."}${shortened ? "\n[Results shortened. Search a directory or use a narrower glob.]" : ""}`;

@@ -16,9 +16,10 @@ const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defau
 const fs = vscode.workspace.fs;
 
 export const workspacePromptInstructions = [
+  "Register subagents in .prophet/subagents/<name>.md. Use a YAML header with description, optional name (defaults to filename stem), and optional model (saved configuration ID or unique display name, defaults to the current chat model). The Markdown body is the subagent's role prompt.",
   "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. The conversation summary prompt is .prophet/system/summary.md. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
   "When the user asks to change a workspace prompt, read the corresponding Markdown file and edit it with workspace tools. In a tool prompt, keep the parameter headings tied to the tool's existing argument names.",
-  "After editing, ask the user to save any unsaved changes and run Prophet: Refresh Workspace Prompts from the VS Code Command Palette with an editor from that workspace folder active. The refreshed prompts take effect on subsequent requests.",
+  "After editing system or tool prompts, ask the user to save changes and run Prophet: Refresh Workspace Prompts with an editor from that workspace folder active. Subagent registrations are read when invoked.",
 ].join("\n\n");
 
 function isFileError(error: unknown, code: string) {
@@ -88,6 +89,10 @@ async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: v
   if (!rootInfo) await fs.createDirectory(root);
   else if (rootInfo.type !== vscode.FileType.Directory) return;
   await inFolder(folder, root);
+  if (!deleted) {
+    const subagents = vscode.Uri.joinPath(root, "subagents");
+    if (!await statIfExists(subagents)) await fs.createDirectory(subagents);
+  }
   for (const { directory, files } of promptTemplates) {
     const parent = vscode.Uri.joinPath(root, directory);
     const candidates = !deleted || deleted.path === parent.path

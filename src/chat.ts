@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { activeFolder, agentPrompt, editorContext } from "./agent/prompt";
-import { runAgent, type AgentTrace, type SummaryCache } from "./agent/run";
+import { addUsage, runAgent, type AgentTrace, type SummaryCache } from "./agent/run";
+import { loadSubagents, subagentModel } from "./agent/subagents";
 import { inFolder, uriFor, WorkspaceTools } from "./agent/tools";
 import { workspacePromptInstructions, type WorkspacePrompts } from "./agent/workspace-prompts";
 import { discoverWorkspaceSkills, workspaceSkillInstructions } from "./agent/workspace-skills";
@@ -551,13 +552,20 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     ]);
     const skills = catalog?.skills ?? [];
     const skillPrompt = workspace && await workspaceSkillInstructions(workspace, skills, expanded);
-    const system = [prompts?.system ?? agentPrompt(false), prompts && workspacePromptInstructions, skillPrompt, customPrompt]
+    const baseSystem = [prompts?.system ?? agentPrompt(false), prompts && workspacePromptInstructions, skillPrompt, customPrompt]
       .filter(Boolean).join("\n\n");
+    const registry = workspace && await loadSubagents(workspace);
+    const system = [baseSystem,
+      workspace && "You can call run_subagent immediately after creating or updating a role in this workspace, including the first role.",
+      registry?.agents.length && "Registered subagents at turn start (call run_subagent by name):\n" +
+        JSON.stringify(registry.agents.map(({ name, description }) => ({ name, description }))),
+      registry?.issues.length && "Subagent registration errors:\n" + registry.issues.join("\n"),
+    ].filter(Boolean).join("\n\n");
     const review = workspace ? this.review.activeSelection() : undefined;
     const metadata = workspace ? editorContext(workspace, review ? review.range.active.line + 1 : undefined) : undefined;
     const input = promptText(expanded, attachment) + (metadata ? `\n\nIDE context metadata:\n${metadata}` : "");
-    const definitions = skills.length ? prompts?.tools : prompts?.tools.filter(tool => tool.name !== "load_skill");
-    return { system, input, definitions, skills, summaryPrompt: prompts?.summary };
+    const definitions = prompts?.tools.filter(tool => tool.name !== "load_skill" || skills.length > 0);
+    return { system, baseSystem, input, definitions, skills, summaryPrompt: prompts?.summary };
   }
 
   private async updateContext(request: number, question: string) {
@@ -623,6 +631,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     let lastPosted = 0;
     let flushTimer: NodeJS.Timeout | undefined;
     let deliveryNote: string | undefined;
+    let tools: WorkspaceTools | undefined;
     const started = Date.now();
     const save = (status: Turn["status"], error?: string, saveTrace = status !== "running") => {
       if (turn && !this.disposed && !this.store.checkpoint(turn, answer, usage, Date.now() - started, status, error, saveTrace ? trace : undefined)) {
@@ -643,12 +652,48 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           modal: true, detail: "The reply and all later messages will be replaced by the new conversation from this point.",
         }, action) !== action) return;
       }
-      const [{ system, input, definitions, skills, summaryPrompt }, secret] = await Promise.all([
+      const [{ system, baseSystem, input, definitions, skills, summaryPrompt }, secret] = await Promise.all([
         this.requestPrompts(question, attachment, folder), this.models.secret(model),
       ]);
       abort.signal.throwIfAborted();
-      const tools = folder && definitions ? new WorkspaceTools(folder, abort.signal, this.review, definitions, skills, () => this.autoApproveTerminal()) : undefined;
       const agent: AgentTrace = { input, messages: [], activity: [] };
+      const onActivity = () => {
+        abort.signal.throwIfAborted();
+        if (save("running", undefined, true)) this.post({ type: "activity", turn, activity: agent.activity });
+        abort.signal.throwIfAborted();
+      };
+      const shared = {
+        ...providerTimeouts(), signal: abort.signal, summaryPrompt, summarize: this.overflow() === "summary", onActivity,
+        maxModelRequestsPerTurn: vscode.workspace.getConfiguration("prophet").get<number>("agent.maxModelRequestsPerTurn"),
+        requestBudget: { started: Date.now(), calls: 0 },
+      };
+      let parentUsage: Usage = {};
+      const childUsage: Usage[] = [];
+      const updateUsage = () => { usage = childUsage.reduce(addUsage, parentUsage); };
+      const autoApprove = () => this.autoApproveTerminal();
+      tools = folder && definitions ? new WorkspaceTools(folder, abort.signal, this.review, definitions, skills, autoApprove,
+        async (name, task) => {
+          const { agents, issues } = await loadSubagents(folder);
+          const role = agents.find(item => item.name === name);
+          if (!role) throw new Error([`Unknown subagent "${name}" in ${folder.name}.`,
+            `Registered names: ${agents.map(agent => agent.name).join(", ") || "(none)"}.`, ...issues].join("\n"));
+          const selected = subagentModel(role, model, this.models.list());
+          const childTools = new WorkspaceTools(folder, abort.signal, this.review,
+            definitions.filter(tool => tool.name !== "run_subagent" && tool.name !== "wait_subagent"), skills, autoApprove);
+          const childSystem = baseSystem + "\n\nSubagent instructions:\n" + role.prompt;
+          requireContext([{ role: "user", content: task }], childSystem, selected.contextWindow, childTools.definitions);
+          const index = childUsage.push({}) - 1;
+          const record = (counts: Usage) => {
+            childUsage[index] = counts;
+            updateUsage();
+          };
+          const child = { input: task, messages: [], activity: agent.activity };
+          const result = await runAgent(selected, await this.models.secret(selected), [], childSystem, child, childTools, {
+            ...shared, sessionId: randomUUID(), callLog: this.models.callLog("chat", turn), onUsage: record, onOmitted: () => {},
+          });
+          record(result.usage);
+          return { text: `[${name} · ${selected.label}]\n${result.text || "(No text returned.)"}` };
+        }) : undefined;
       if (tools) trace = agent;
       if (!summarizeNow) requireContext([{ role: "user", content: input }], system, model.contextWindow, tools?.definitions);
       abort.signal.throwIfAborted();
@@ -660,14 +705,13 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       this.refresh(true);
       this.owner?.saveTabs();
       const result = await runAgent(model, secret, startedTurn.history, system, agent, tools, {
-        ...providerTimeouts(), sessionId: conversation, summaryPrompt, summarizeNow, summarize: this.overflow() === "summary",
+        ...shared, sessionId: conversation, summarizeNow,
         summaryCache: this.summaryCache, onCache: cache => { this.summaryCache = cache; },
         onSummary: () => {
           omitted = "Earlier context was summarized. Full history is saved.";
           this.post({ type: "notice", text: omitted });
         },
-        maxModelRequestsPerTurn: vscode.workspace.getConfiguration("prophet").get<number>("agent.maxModelRequestsPerTurn"),
-        signal: abort.signal, callLog: this.models.callLog("chat", turn),
+        callLog: this.models.callLog("chat", turn),
         onContext: usage => {
           this.activeContext = usage;
           this.post({ type: "context", turn, usage });
@@ -675,10 +719,6 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         onOmitted: count => {
           omitted = `${count} earlier ${count === 1 ? "turn was" : "turns were"} left out to fit the model's context window. Full history is saved.`;
           this.post({ type: "notice", text: omitted, warning: true });
-        },
-        onActivity: () => {
-          if (save("running", undefined, true)) this.post({ type: "activity", turn, activity: agent.activity });
-          abort.signal.throwIfAborted();
         },
         onText: delta => {
           answer += delta;
@@ -693,10 +733,11 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           else flushTimer = setTimeout(flush, delay).unref();
         },
         onBufferedResponse: () => { deliveryNote = "The endpoint returned complete JSON for at least one model request."; },
-        onUsage: counts => { usage = counts; },
+        onUsage: counts => { parentUsage = counts; updateUsage(); },
       });
       answer = result.text;
-      usage = result.usage;
+      parentUsage = result.usage;
+      updateUsage();
       const stop = result.stopReason === "length" ? "The model reached its output token limit."
         : result.stopReason === "incomplete" ? "The model stopped before completing its response." : undefined;
       const saved = save("complete", [deliveryNote, omitted, stop].filter(Boolean).join(" ") || undefined);
@@ -704,6 +745,8 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       else if (omitted) this.post({ type: "notice", text: "" });
     } catch (error) {
       const cancelled = abort.signal.aborted;
+      abort.abort();
+      await tools?.collectBackground();
       const saved = save(cancelled ? "cancelled" : "failed", cancelled ? undefined
         : error instanceof Error ? error.message : "Model request failed.");
       if (!saved) this.notice(new Error("This chat was changed in another window."));

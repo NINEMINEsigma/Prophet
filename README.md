@@ -40,6 +40,25 @@ Prophet 是一个可独立安装的 VS Code 编程 Agent。它使用你配置的
 - **调用详情**。在设置页打开 **调用记录**，运行 **Prophet: Show Model Calls** 也可跳到这里。点回复旁的 **Calls** 会筛选当前回复，选中一条记录后可查看状态、耗时、TTFB、TTFR、TTFT 和 Token 用量。一次 Agent 回复涉及多轮模型请求时，每轮都有独立记录。
 - **请求和响应内容**。在 Prophet 设置的 **调用记录** 页开启 **详细记录** 后，新调用的请求头、请求体与响应流会写入本地 SQLite。开关保存在同一个数据库中。详细内容可能包含提示词和工作区内容，记录会遮盖 URL 查询值、认证和自定义请求头的值。请求与响应内容分别最多捕获 1 MiB。
 
+### 工作区 Subagent
+
+在受信任的工作区中，每个 `.prophet/subagents/*.md` 文件注册一个角色。主 Agent 根据 `description` 选择角色，也可以在聊天中直接指定“请调用 reviewer 审查当前改动”。例如，创建 `.prophet/subagents/reviewer.md`：
+
+```markdown
+---
+description: 审查代码变更，查找行为回归和遗漏的边界条件
+model: 代码审查模型
+---
+
+阅读与任务相关的改动，按影响排序列出发现，并给出文件位置。
+```
+
+默认以文件名（去掉 `.md`）作为调用名称，也可以在文件头用 `name` 指定。将 `model` 填为 Prophet 已保存的模型配置 ID 或唯一的显示名称；省略时继承当前聊天模型。每次委派都会读取当前工作区的注册文件，主 Agent 创建或修改角色后即可在同一轮调用。
+
+主 Agent 通过 `run_subagent` 传入任务和所需上下文。子 Agent 使用独立的消息历史，可以调用工作区工具，沿用当前聊天的终端审批、取消信号与单轮模型请求额度。任务完成后，工具结果显示角色、实际使用的模型配置和回复，由主 Agent 继续处理。
+
+每次委派时，主 Agent 可以用 `mode` 选择执行方式。默认的 `blocking` 会等待子 Agent 返回再继续。`background` 会立即返回任务 ID，主 Agent 可以同时处理独立工作，再用 `wait_subagent` 和该 ID 取得结果。若主 Agent 准备结束本轮时还有未领取的任务，Prophet 会等待这些任务并将结果交给主 Agent 汇总。点击 **Stop response** 会同时取消本轮的主 Agent 和后台任务。
+
 ## 持久化与迁移
 
 扩展使用 VS Code 的本地扩展存储目录保存 `prophet.sqlite`。运行 **Prophet: Reveal Data Folder** 可以打开该目录。可通过用户设置 `prophet.dataDirectory` 指定绝对路径，重新加载窗口后生效。模型配置和用量以数据库为范围，会话历史按工作区区分。更改存储目录前，可以运行 **Prophet: Back Up Local Data**，将数据库备份到一个新文件。恢复时关闭使用该目录的所有 VS Code 窗口，在目标目录放置名为 `prophet.sqlite` 的备份副本，再打开窗口。恢复后进入原工作区，使用 **History** 查找会话。

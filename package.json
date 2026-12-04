@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.2.30",
+  "version": "0.2.37",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,
@@ -62,6 +62,10 @@
       ]
     },
     "commands": [
+      {
+        "command": "prophet.attachExplorerResources",
+        "title": "引用到 Prophet 对话"
+      },
       {
         "command": "prophet.settings",
         "title": "Open Settings",
@@ -143,8 +147,20 @@
         "icon": "$(discard)"
       }
     ],
+    "keybindings": [
+      {
+        "command": "prophet.attachSelection",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l",
+        "when": "editorTextFocus && editorHasSelection && isWorkspaceTrusted"
+      }
+    ],
     "menus": {
+      "explorer/context": [
+        { "command": "prophet.attachExplorerResources", "when": "isWorkspaceTrusted && resourceSet", "group": "navigation@90" }
+      ],
       "commandPalette": [
+        { "command": "prophet.attachExplorerResources", "when": "false" },
         { "command": "prophet.review.keepBlock", "when": "false" },
         { "command": "prophet.review.undoBlock", "when": "false" },
         { "command": "prophet.review.keepFile", "when": "false" },

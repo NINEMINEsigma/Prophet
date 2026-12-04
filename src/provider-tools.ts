@@ -7,7 +7,7 @@ export type Replay =
   | { protocol: "openai-responses" | "anthropic"; items: Record<string, unknown>[] };
 
 export type Message =
-  | { readonly role: "user"; readonly content: string }
+  | { readonly role: "user"; readonly content: string; readonly images?: readonly string[] }
   | { readonly role: "assistant"; readonly content: string; readonly calls?: readonly ToolCall[]; readonly replay?: Replay }
   | { readonly role: "tool"; readonly content: string; readonly callId: string; readonly error?: boolean };
 
@@ -35,7 +35,18 @@ export function projectMessages(protocol: Protocol, messages: readonly Message[]
   const output: Record<string, unknown>[] = [];
   for (const message of messages) {
     if (message.role === "user") {
-      output.push({ role: "user", content: message.content });
+      if (!message.images?.length) {
+        output.push({ role: "user", content: message.content });
+        continue;
+      }
+      const content: Record<string, unknown>[] = message.images.map(url => {
+        if (protocol === "openai-chat") return { type: "image_url", image_url: { url } };
+        if (protocol === "openai-responses") return { type: "input_image", image_url: url, detail: "auto" };
+        const separator = url.indexOf(";");
+        return { type: "image", source: { type: "base64", media_type: url.slice(5, separator), data: url.slice(separator + 8) } };
+      });
+      if (message.content) content.push({ type: protocol === "openai-responses" ? "input_text" : "text", text: message.content });
+      output.push({ role: "user", content });
       continue;
     }
     if (message.role === "tool") {

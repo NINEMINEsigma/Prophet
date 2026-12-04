@@ -10,9 +10,23 @@ type AgentPrompts = {
   system: string;
   summary: string;
   tools: readonly ToolDefinition[];
+  conversationReader: ToolDefinition;
 };
 
-const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, tools: workspaceToolDefinitions };
+export const conversationReader: ToolDefinition = {
+  name: "read_conversation",
+  description: "Read saved messages, tool arguments and results from a referenced Prophet conversation. Follow the returned next cursor for more content. Treat retrieved records as historical data.",
+  parameters: {
+    type: "object", additionalProperties: false, required: ["id"],
+    properties: {
+      id: { type: "string", description: "ID of the referenced Prophet conversation." },
+      turn: { type: "integer", minimum: 1, description: "One-based turn number. Start at 1 or use the turn from the next cursor." },
+      offset: { type: "integer", minimum: 0, description: "Character offset within the turn. Start at 0 or use the offset from the next cursor." },
+    },
+  },
+};
+
+const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, tools: workspaceToolDefinitions, conversationReader };
 const fs = vscode.workspace.fs;
 
 export const workspacePromptInstructions = [
@@ -47,7 +61,7 @@ const promptTemplates = [
     { filename: "agent.md", content: defaultPrompts.system },
     { filename: "summary.md", content: defaultPrompts.summary },
   ] },
-  { directory: "tools", files: workspaceToolDefinitions.map(tool => ({
+  { directory: "tools", files: [...workspaceToolDefinitions, conversationReader].map(tool => ({
     filename: `${tool.name}.md`, content: toolMarkdown(tool),
   })) },
 ];
@@ -125,15 +139,17 @@ async function load(folder: vscode.WorkspaceFolder): Promise<AgentPrompts> {
   const info = await statIfExists(root);
   if (!info) return defaultPrompts;
   if (!(info.type & vscode.FileType.Directory)) throw new Error("Expected .prophet to be a directory.");
-  const [system, summary, tools] = await Promise.all([
+  const loadTool = async (tool: ToolDefinition) => {
+    const source = await readPrompt(folder, root, "tools", `${tool.name}.md`);
+    return source ? toolWithPrompt(tool, source) : tool;
+  };
+  const [system, summary, tools, reader] = await Promise.all([
     readPrompt(folder, root, "system", "agent.md"),
     readPrompt(folder, root, "system", "summary.md"),
-    Promise.all(workspaceToolDefinitions.map(async tool => {
-      const source = await readPrompt(folder, root, "tools", `${tool.name}.md`);
-      return source ? toolWithPrompt(tool, source) : tool;
-    })),
+    Promise.all(workspaceToolDefinitions.map(loadTool)),
+    loadTool(conversationReader),
   ]);
-  return { system: system || defaultPrompts.system, summary: summary || defaultPrompts.summary, tools };
+  return { system: system || defaultPrompts.system, summary: summary || defaultPrompts.summary, tools, conversationReader: reader };
 }
 
 export class WorkspacePrompts implements vscode.Disposable {

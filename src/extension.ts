@@ -79,6 +79,13 @@ export async function activate(context: vscode.ExtensionContext) {
       chat.refreshAll();
       void vscode.window.showInformationMessage(`Prophet refreshed workspace prompts for "${folder.name}".`);
     }),
+    vscode.commands.registerCommand("prophet.attachExplorerResources", async (resource: vscode.Uri, selected?: vscode.Uri[]) => {
+      try {
+        await chat.attachExplorerResources(selected?.length ? selected : [resource]);
+      } catch (error) {
+        void vscode.window.showErrorMessage(error instanceof Error ? error.message : "无法引用所选项目。");
+      }
+    }),
     register("prophet.attachSelection", () => chat.attachSelection()),
     register("prophet.generateCommit", () => editor.generateCommit()),
     register("prophet.modelCalls", () => settings.show("calls")),

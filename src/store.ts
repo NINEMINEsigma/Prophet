@@ -13,9 +13,25 @@ export interface Conversation {
   updated: number;
 }
 
-export interface Attachment {
-  label: string;
+export interface SelectionReference {
+  kind?: "selection";
+  token: string;
+  uri: string;
   text: string;
+  start: [number, number];
+  end: [number, number];
+}
+
+export type ChatReference = SelectionReference
+  | { kind: "directory"; token: string; text: string; uri: string }
+  | { kind: "file"; token: string; text: string; uri: string }
+  | { kind: "conversation"; token: string; text: string; conversation: string };
+
+export interface Attachment {
+  images?: string[];
+  label?: string;
+  text?: string;
+  references?: ChatReference[];
 }
 
 export interface Turn {
@@ -185,6 +201,38 @@ export class Store {
     }));
   }
 
+  referencedChats(conversation: string, before?: string): string[] {
+    const rows = this.db.prepare(`
+      SELECT DISTINCT json_extract(r.value, '$.conversation') AS id FROM turns t,
+        json_each(t.attachment, '$.references') r
+      WHERE t.conversation = ? AND json_extract(r.value, '$.kind') = 'conversation'
+        AND (? IS NULL OR t.sequence < (SELECT sequence FROM turns WHERE id = ?))
+    `).all(conversation, before ?? null, before ?? null);
+    return rows.map(row => String(row.id));
+  }
+
+  readConversation(workspace: string, id: string, turn: number, offset: number): string {
+    const row = this.db.prepare(`
+      SELECT question, attachment, agent, answer, status, error FROM turns
+      WHERE conversation = (SELECT id FROM conversations WHERE workspace = ? AND id = ?)
+      ORDER BY sequence LIMIT 1 OFFSET ?
+    `).get(workspace, id, turn - 1);
+    if (!row) throw new Error("Conversation or turn no longer available.");
+    const attachment = decodeAttachment(row.attachment);
+    const trace = decodeAgent(row.agent);
+    const record = {
+      question: promptText(String(row.question), attachment), attachedImages: attachment?.images?.length || undefined,
+      messages: trace?.messages.map(message => message.role === "assistant"
+        ? { role: message.role, content: message.content, calls: message.calls } : message),
+      activity: turnActivity(trace), answer: row.answer, status: row.status, error: row.error,
+    };
+    const source = JSON.stringify(record, null, 2);
+    const end = Math.min(offset + 12000, source.length);
+    const count = this.turnCount(id);
+    const next = end < source.length ? { turn, offset: end } : turn < count ? { turn: turn + 1, offset: 0 } : null;
+    return JSON.stringify({ turn, totalTurns: count, offset, next, content: source.slice(offset, end) });
+  }
+
   answer(conversation: string, id: string): string | undefined {
     return this.db.prepare("SELECT answer FROM turns WHERE conversation = ? AND id = ?")
       .get(conversation, id)?.answer as string | undefined;
@@ -222,7 +270,9 @@ export class Store {
       ORDER BY sequence
     `).all(conversation, before ?? null, conversation, before ?? null).flatMap<Message>(row => {
       const agent = includeTools ? decodeAgent(row.agent) : undefined;
-      const prompt = { role: "user", content: agent?.input ?? promptText(String(row.question), decodeAttachment(row.attachment)) } as const;
+      const attachment = decodeAttachment(row.attachment);
+      const prompt = { role: "user", content: agent?.input ?? promptText(String(row.question), attachment),
+        ...(attachment?.images?.length && { images: attachment.images }) } as const;
       const answer = String(row.answer);
       // A failed trace may end with an assistant tool call whose result was never saved.
       if (row.status === "failed") return [prompt, { role: "assistant", content: failedTurnReply(answer, agent) }];
@@ -241,7 +291,7 @@ export class Store {
 
   beginTurn(workspace: string, conversation: string, question: string, attachment: Attachment | undefined, model: Model,
     options: { trace?: AgentTrace; replace?: TurnTarget } = {}) {
-    const title = Array.from(question.trim().replace(/\s+/g, " ")).slice(0, 70).join("");
+    const title = Array.from(question.trim().replace(/\s+/g, " ")).slice(0, 70).join("") || (attachment?.images?.length ? "Image message" : "");
     return this.transaction(() => {
       if (options.replace) this.removeTurns(conversation, this.target(workspace, conversation, options.replace).sequence);
       this.db.prepare("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?, ?)")
@@ -366,5 +416,11 @@ function turnActivity(trace: AgentTrace | undefined) {
 }
 
 export function promptText(question: string, attachment?: Attachment): string {
-  return attachment ? `${question}\n\nEditor selection (${attachment.label}):\n${attachment.text}` : question;
+  const refs = new Map(attachment?.references?.map(ref => [ref.token, ref]));
+  const expanded = question.replace(/⟦[^⟦⟧]*⟧/gu, token => {
+    const ref = refs.get(token);
+    const label = ref?.kind === "directory" ? "Workspace directory" : ref?.kind === "file" ? "Workspace file" : ref?.kind === "conversation" ? "Conversation history" : "Editor selection";
+    return ref ? `\n${label} ${token}:\n${ref.text}\n` : token;
+  });
+  return attachment?.label ? `${expanded}\n\nEditor selection (${attachment.label}):\n${attachment.text}` : expanded;
 }

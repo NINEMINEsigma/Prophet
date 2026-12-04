@@ -20,6 +20,14 @@ Use Node.js 22.16+ with npm and desktop VS Code 1.109+.
 
 Match the surrounding code. Use two-space indentation, double quotes, and semicolons in TypeScript and JavaScript. Use kebab-case for multiword filenames, `camelCase` for functions and variables, and `PascalCase` for types and classes. `npm run build` enforces strict TypeScript checking.
 
+## Model Tool Prompts
+
+When adding or changing a model-callable tool, update its implementation, schema, and editable workspace prompt in the same change. This also applies to tools enabled only in certain contexts, such as `read_conversation`.
+
+- Register the tool with the template generation and loading paths in `src/agent/workspace-prompts.ts`. A trusted workspace must generate or restore `.prophet/tools/<exact_tool_name>.md` even when the tool is currently inactive. Preserve existing user edits.
+- Keep the template's tool description and parameter headings aligned with the runtime schema. Build the model request from the loaded definition so edits take effect after **Prophet: Refresh Workspace Prompts**. When applying per-request constraints such as allowed conversation IDs, preserve the loaded descriptions.
+- In the human acceptance steps for a tool change, include checking that an existing workspace gains the missing file and that an edited description appears in the model request after refresh.
+
 ## Testing
 
 Use `node:test` with `node:assert/strict`. Name suites after the module or feature, such as `test/model-panel.test.cjs`, and describe the expected behavior in each test name. Use loopback HTTP fixtures for provider tests and temporary SQLite databases for persistence tests. A human reviewer can run a focused suite with `node --test test/provider.test.cjs` after building. CI runs tests and packages the extension on Windows, macOS, and Linux. No coverage threshold is configured.

@@ -22,7 +22,8 @@ function textTokens(value: string): number {
   return Math.ceil(characters / 4) + lines;
 }
 
-const messageTokens = (message: Message) => 8 + textTokens(message.content) + (message.role === "assistant"
+const messageTokens = (message: Message) => 8 + textTokens(message.content)
+  + (message.role === "user" ? (message.images?.length ?? 0) * 1024 : 0) + (message.role === "assistant"
   ? (message.calls ? textTokens(JSON.stringify(message.calls)) : 0) + (message.replay ? textTokens(JSON.stringify(message.replay)) : 0)
   : 0);
 const contextBudget = (window: number) => window - Math.floor(window / 10);

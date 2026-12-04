@@ -205,6 +205,18 @@ main {
 .prompt .text { grid-column: 1; font-weight: 500; }
 .prompt-actions { grid-area: 1 / 2; display: flex; gap: 1px; margin: -3px -4px 0 0; }
 .prompt-actions .icon { width: 23px; height: 23px; }
+.chat-images { display: flex; flex-wrap: wrap; gap: 6px; margin: 3px 0; }
+.prompt .chat-images { grid-column: 1 / -1; }
+.chat-image { position: relative; }
+.chat-image img { display: block; width: auto; max-width: 112px; height: 64px; object-fit: contain; border-radius: 4px; }
+.image-remove {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 0 4px;
+  color: var(--foreground);
+  background: var(--surface);
+}
 .prompt .selection { grid-column: 1 / -1; }
 .reply { min-width: 0; padding: 8px 10px 0; }
 .meta { display: flex; align-items: center; gap: 6px; min-height: 23px; margin-bottom: 3px; font-size: .86em; }
@@ -541,12 +553,29 @@ main {
 }
 
 #question-format {
+  z-index: 1;
   position: absolute;
   inset-block: 0;
   inset-inline-start: 0;
   overflow: hidden;
   pointer-events: none;
 }
+
+.selection-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  font: inherit;
+  line-height: inherit;
+  color: var(--vscode-textLink-foreground, var(--accent));
+  background: var(--surface);
+  cursor: pointer;
+  white-space: inherit;
+  overflow-wrap: inherit;
+  pointer-events: auto;
+}
+.selection-link:hover { text-decoration: underline; }
 
 .skill-token {
   --token-ink: var(--vscode-editorWarning-foreground, #d5a944);
@@ -583,6 +612,9 @@ main {
   background: var(--vscode-editor-selectionBackground, #3873aa);
 }
 .composer #question::placeholder { color: var(--vscode-input-placeholderForeground, var(--muted)); opacity: 1; }
+.composer.drop-active { outline: 2px solid var(--vscode-focusBorder, var(--accent)); }
+.folder-options { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; }
+.folder-reference { padding-inline: 8px; color: var(--vscode-textLink-foreground, var(--accent)); }
 .composer-toolbar { min-width: 0; margin-top: 3px; }
 
 .composer-context {

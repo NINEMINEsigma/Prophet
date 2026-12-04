@@ -66,6 +66,7 @@ async function summarizeMessages(messages: readonly Message[], previous: string,
   for (const key of ["max_tokens", "max_output_tokens", "max_completion_tokens", "thinking", "reasoning", "reasoning_effort"]) delete parameters[key];
   const compactModel = { ...model, maxOutput, parameters, thinkingBudget: undefined, reasoningEffort: undefined };
   const transcript = messages.map(message => JSON.stringify({ role: message.role, content: message.content,
+    ...(message.role === "user" && message.images?.length && { attachedImages: message.images.length }),
     ...(message.role === "assistant" && { calls: message.calls }), ...(message.role === "tool" && { callId: message.callId }) })).join("\n");
   let offset = 0;
   while (offset < transcript.length) {
@@ -95,6 +96,7 @@ export async function runAgent(
   tools: Tools | undefined, options: Generation & {
     readonly maxModelRequestsPerTurn?: number;
     readonly requestBudget?: { started: number; calls: number };
+    readonly images?: readonly string[];
     readonly summarize?: boolean;
     readonly summarizeNow?: boolean;
     readonly summaryPrompt?: string;
@@ -112,7 +114,7 @@ export async function runAgent(
   }
   const summaryPrompt = options.summaryPrompt ?? defaultSummaryPrompt;
   const budget = options.requestBudget ?? { started: Date.now(), calls: 0 };
-  const prompt = { role: "user", content: trace.input } as const;
+  const prompt = { role: "user", content: trace.input, images: options.images } as const;
   let usage: Usage = {};
   let text = "";
   let omitted = 0;
@@ -142,7 +144,7 @@ export async function runAgent(
     let current = prompt;
     let context;
     for (;;) {
-      if (summary) current = { role: "user", content: `Summary of earlier conversation:\n${summary}\n\nCurrent user request:\n${prompt.content}` };
+      if (summary) current = { ...prompt, content: `Summary of earlier conversation:\n${summary}\n\nCurrent user request:\n${prompt.content}` };
       const remaining = history.slice(covered);
       const continuation = trace.messages.slice(continuationStart);
       if (options.summarize && model.contextWindow && continuation.length &&

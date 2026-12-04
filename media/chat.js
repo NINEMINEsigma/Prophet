@@ -39,15 +39,19 @@
   let pendingFiles = [];
   let skillRequest = 0;
   let skillMenu;
+  let mentionRequest = 0;
+  let mentionTimer;
+  let pendingMention;
   let commandNames = new Set();
   let skillNames = new Set();
   let composingQuestion = false;
+  let readingImages = false;
 
   const send = (type, data) => vscode.postMessage({ type, conversation: state?.conversation, ...data });
 
   function keepDraft() {
     if (!state) return;
-    draft = { conversation: state.conversation, question: question.value, beforeEdit: draft.beforeEdit };
+    draft = { conversation: state.conversation, question: question.value, beforeEdit: draft.beforeEdit, inserted: draft.inserted };
     drafts[state.conversation] = draft;
     vscode.setState({ drafts });
     updateSendButton();
@@ -59,14 +63,14 @@
   }
 
   function updateSendButton() {
-    const blocked = !state || (state.busy && !immediateCommand());
+    const blocked = Boolean(pendingMention) || readingImages || !state || (state.busy && !immediateCommand());
     get("send").hidden = Boolean(state?.busy && blocked);
     get("send").disabled = blocked;
   }
 
   function submit() {
     const value = question.value;
-    if (!state || (state.busy && !immediateCommand()) || !value.trim()) return;
+    if (!state || pendingMention || readingImages || (state.busy && !immediateCommand()) || (!value.trim() && !state.images?.length)) return;
     closeSkillSuggestions();
     get("send").disabled = true;
     notice.textContent = "";
@@ -140,6 +144,10 @@
     const cursor = question.selectionStart;
     if (question.disabled || composingQuestion || cursor !== question.selectionEnd) return;
     const before = question.value.slice(0, cursor);
+    const at = !state?.busy && /(?<![a-zA-Z0-9_@])@([^\s@⟦⟧]*)$/u.exec(before);
+    if (at && before.lastIndexOf("⟦") <= before.lastIndexOf("⟧")) {
+      return { start: at.index, end: cursor, marker: "@", query: at[1] };
+    }
     const token = /(?<![\p{L}\p{N}_$-])(\$)([\p{L}\p{N}-]*)$/u.exec(before)
       ?? /(?<![\p{L}\p{N}_.\/\\:$-])(\/)([\p{L}\p{N}-]*)$/u.exec(before);
     if (!token || token.index + token[0].length !== cursor) return;
@@ -162,21 +170,42 @@
     questionFormat.scrollLeft = question.scrollLeft;
   }
 
+  function referenceMatches(value, tokens) {
+    const known = new Set(tokens);
+    return [...value.matchAll(/⟦[^⟦⟧]*⟧/gu)].filter(match => known.has(match[0]));
+  }
+
+  function referenceLink(token, turn) {
+    const link = element("a", "selection-link", token);
+    link.href = "#";
+    link.title = "Open reference";
+    link.addEventListener("mousedown", event => event.preventDefault());
+    link.addEventListener("click", event => {
+      event.preventDefault();
+      send("open-selection", { token, turn });
+    });
+    return link;
+  }
+
   function renderSkillTokens() {
     const value = question.value;
     const matches = composingQuestion ? [] : [...value.matchAll(skillMentionPattern)]
       .filter(match => match.index !== skillMenu?.start && (skillNames.has(match[1] ?? match[2])
         || (match[2] && !value.slice(0, match.index).trim() && commandNames.has(match[2]))));
-    questionFormat.hidden = !matches.length;
-    question.classList.toggle("show-skill-tokens", Boolean(matches.length));
-    if (!matches.length) {
+    const refs = referenceMatches(value, state?.referenceTokens);
+    const tokens = [...matches, ...refs].sort((a, b) => a.index - b.index);
+    questionFormat.hidden = !tokens.length;
+    question.classList.toggle("show-skill-tokens", Boolean(tokens.length));
+    if (!tokens.length) {
       questionFormat.replaceChildren();
       return;
     }
     const formatted = document.createDocumentFragment();
     let offset = 0;
-    for (const match of matches) {
-      formatted.append(value.slice(offset, match.index), element("span", "skill-token", match[0]));
+    for (const match of tokens) {
+      if (match.index < offset) continue;
+      const node = match[0].startsWith("⟦") ? referenceLink(match[0]) : element("span", "skill-token", match[0]);
+      formatted.append(value.slice(offset, match.index), node);
       offset = match.index + match[0].length;
     }
     formatted.append(value.slice(offset), "\u200b");
@@ -185,6 +214,7 @@
   }
 
   function closeSkillSuggestions() {
+    clearTimeout(mentionTimer);
     skillMenu = undefined;
     skillSuggestions.hidden = true;
     question.removeAttribute("aria-activedescendant");
@@ -198,7 +228,8 @@
 
   function highlightSkill(index, scroll = false) {
     skillMenu.selected = index;
-    const options = [...skillMatches.querySelectorAll("[data-skill-index]"), manageSkills];
+    const options = [...skillMatches.querySelectorAll("[data-skill-index]")];
+    if (!manageSkills.hidden) options.push(manageSkills);
     for (const [position, option] of options.entries()) {
       option.setAttribute("aria-selected", String(position === index));
     }
@@ -246,6 +277,29 @@
       row.title = item.description;
       row.append(title, element("small", "skill-description", item.description));
     }
+    manageSkills.hidden = mention.marker === "@";
+    if (mention.marker === "@") {
+      for (const [kind, heading] of [["up", "Location"], ["directory", "Current folder"], ["browse", "Folders"], ["conversation", "Conversation history"], ["file", "Files"]]) {
+        const items = kind === "up" && skillMenu.path?.length ? [{ kind, name: "‹ Back" }]
+          : (skillMenu.items ?? []).filter(item => item.kind === kind);
+        if (!items.length) continue;
+        const node = group(heading);
+        for (const item of items) {
+          const container = kind === "browse" ? element("div", "folder-options") : node;
+          if (container !== node) node.append(container);
+          const row = option(container, item);
+          row.title = item.name;
+          row.append(element("span", "skill-name", kind === "browse" ? item.name + "  ›" : item.name));
+          if (kind === "browse") {
+            const attach = option(container, { kind: "directory", id: item.id });
+            attach.classList.add("folder-reference");
+            attach.textContent = "引用";
+            attach.setAttribute("aria-label", "引用目录 " + item.name);
+          }
+          if (item.description) row.append(element("small", "skill-description", item.description));
+        }
+      }
+    }
     if (matchingSkills.length) {
       const node = group("Skills");
       const visible = query || skillMenu.expanded ? matchingSkills : matchingSkills.slice(0, 3);
@@ -264,7 +318,7 @@
     skillMenu.matches = matches;
     const status = get("skill-status");
     status.hidden = matches.length > 0;
-    status.textContent = skills ? "No matching suggestions." : "Loading suggestions…";
+    status.textContent = (skills || skillMenu.items) ? "No matching suggestions." : "Loading suggestions…";
     skillMatches.hidden = !matches.length;
     skillMatches.replaceChildren(...groups);
     skillSuggestions.hidden = false;
@@ -276,17 +330,50 @@
   function updateSkillSuggestions() {
     const mention = skillMention();
     if (!mention) return closeSkillSuggestions();
-    if (skillMenu?.start !== mention.start) {
-      skillMenu = { start: mention.start, request: requestWorkspaceSkills() };
+    if (mention.marker === "@") {
+      if (skillMenu?.marker !== "@" || skillMenu.start !== mention.start || skillMenu.query !== mention.query) {
+        const request = ++mentionRequest;
+        clearTimeout(mentionTimer);
+        const path = skillMenu?.marker === "@" && skillMenu.start === mention.start ? skillMenu.path : [];
+        skillMenu = { start: mention.start, marker: "@", request, path };
+        mentionTimer = setTimeout(() => send("mention-options", { request, query: mention.query, directory: path?.at(-1) }), 100);
+      }
+    } else if (skillMenu?.start !== mention.start || skillMenu.marker !== mention.marker) {
+      clearTimeout(mentionTimer);
+      skillMenu = { start: mention.start, marker: mention.marker, request: requestWorkspaceSkills() };
     }
     showSkillSuggestions(mention);
   }
 
+  function resolveReference(resource, start = question.selectionStart, end = question.selectionEnd) {
+    if (!state || state.busy || pendingMention) return;
+    pendingMention = { request: ++mentionRequest, start, end, value: question.value };
+    question.readOnly = true;
+    closeSkillSuggestions();
+    updateSendButton();
+    notice.textContent = "";
+    send("resolve-mention", { request: pendingMention.request, ...resource });
+  }
+
   function insertSkill(index) {
-    if (index === skillMenu?.matches.length) return openSkillsSettings();
+    if (!manageSkills.hidden && index === skillMenu?.matches.length) return openSkillsSettings();
     const skill = skillMenu?.matches[index];
     const mention = skillMention();
     if (!skill || !mention || skillMenu.start !== mention.start) return;
+    if (mention.marker === "@") {
+      if (skill.kind === "browse" || skill.kind === "up") {
+        const path = skillMenu.path ?? [];
+        skillMenu.path = skill.kind === "up" ? path.slice(0, -1) : [...path, skill.id];
+        question.setRangeText("@", mention.start, mention.end, "end");
+        skillMenu.query = undefined;
+        keepDraft();
+        updateSkillSuggestions();
+        return;
+      }
+      if (!skill.kind || pendingMention) return;
+      resolveReference({ kind: skill.kind, id: skill.id }, mention.start, mention.end);
+      return;
+    }
     if (skill.expand) {
       skillMenu.expanded = true;
       showSkillSuggestions(mention);
@@ -372,7 +459,7 @@
     button.append(actionGlyph(glyph));
     button.addEventListener("click", () => {
       notice.textContent = "";
-      send(type, { id: turn.id, head, conversation: state.conversation, hasDraft: Boolean(question.value.trim() || state.attachment) });
+      send(type, { id: turn.id, head, conversation: state.conversation, hasDraft: Boolean(question.value.trim() || state.attachment || state.images?.length) });
     });
     return button;
   }
@@ -796,6 +883,31 @@
     for (const card of cards.splice(activity.length)) card.node.remove();
   }
 
+  function renderImages(container, images, editable = false) {
+    container.hidden = !images?.length;
+    container.replaceChildren();
+    (images ?? []).forEach((url, index) => {
+      const item = element("div", "chat-image");
+      const image = document.createElement("img");
+      image.src = url;
+      image.alt = `Attached image ${index + 1}`;
+      item.append(image);
+      if (editable) {
+        const remove = element("button", "image-remove", "×");
+        remove.type = "button";
+        remove.title = `Remove image ${index + 1}`;
+        remove.setAttribute("aria-label", remove.title);
+        remove.disabled = state.busy;
+        remove.addEventListener("click", () => {
+          for (const button of container.querySelectorAll("button")) button.disabled = true;
+          send("remove-image", { index });
+        });
+        item.append(remove);
+      }
+      container.append(item);
+    });
+  }
+
   function renderTurns() {
     const scroll = followScroll();
     const inspect = document.activeElement?.closest(".tool") ? document.activeElement : undefined;
@@ -807,8 +919,20 @@
     for (const turn of state.turns) {
       const card = element("article", "turn");
       const prompt = element("div", "prompt");
-      prompt.append(element("div", "text", turn.question));
-      if (turn.attachment) {
+      const message = element("div", "text");
+      let offset = 0;
+      for (const match of referenceMatches(turn.question, turn.attachment?.references?.map(ref => ref.token))) {
+        message.append(turn.question.slice(offset, match.index), referenceLink(match[0], turn.id));
+        offset = match.index + match[0].length;
+      }
+      message.append(turn.question.slice(offset));
+      prompt.append(message);
+      if (turn.attachment?.images?.length) {
+        const images = element("div", "chat-images");
+        renderImages(images, turn.attachment.images);
+        prompt.append(images);
+      }
+      if (turn.attachment?.label) {
         const details = element("details", "selection");
         details.append(element("summary", "", turn.attachment.label), element("pre", "code", turn.attachment.text));
         prompt.append(details);
@@ -902,6 +1026,10 @@
     const wasEditing = state?.editing;
     const previousTurns = state?.turns;
     state = incoming;
+    if (changed || wasEditing !== state.editing || state.busy) {
+      pendingMention = undefined;
+      question.readOnly = false;
+    }
     renderTabs();
     if (changed) {
       draft = drafts[state.conversation] ?? {};
@@ -920,6 +1048,18 @@
       keepDraft();
       notice.textContent = "";
     }
+    const pending = state.pendingReferences ?? [];
+    const fresh = pending.filter(token => !draft.inserted?.includes(token));
+    if (fresh.length) {
+      question.focus();
+      question.setRangeText(fresh.join(" "), question.selectionStart, question.selectionEnd, "end");
+      keepDraft();
+    }
+    draft.inserted = pending;
+    if (pending.length) {
+      vscode.setState({ drafts });
+      send("references-inserted", { tokens: pending });
+    }
     if (changed || wasBusy !== state.busy || wasEditing !== state.editing || state.accepted
       || typeof state.draft === "string" || state.turns.length !== previousTurns?.length
       || state.turns.some((turn, index) => turn.id !== previousTurns[index]?.id)) renderTurns();
@@ -930,7 +1070,7 @@
     model.title = selected?.label ?? "";
     model.setAttribute("aria-label", selected ? "Chat model: " + selected.label : "Chat model");
     get("empty").hidden = Boolean(state.turns.length);
-    question.placeholder = state.turns.length ? "Add a follow-up" : "Ask about your code…";
+    question.placeholder = state.turns.length ? "Add a follow-up · @ to reference" : "Ask about your code… · @ to reference";
     get("welcome").textContent = configured ? "What are you working on?" : "Connect a model";
     get("hint").textContent = configured
       ? "Ask a question or attach a selection from the editor."
@@ -938,6 +1078,7 @@
     get("setup").hidden = configured;
     get("earlier").hidden = !state.hasEarlier;
     get("earlier").disabled = state.busy;
+    renderImages(get("draft-images"), state.images, true);
     attachment.hidden = !state.attachment;
     attachment.querySelector("span").textContent = state.attachment ?? "";
     get("editing").hidden = !state.editing;
@@ -979,10 +1120,28 @@
       vscode.setState({ drafts });
     }
     if (data.type === "state") render(data);
+    if (data.type === "mention-options" && skillMenu?.marker === "@" && skillMenu.request === data.request) {
+      skillMenu.items = data.items;
+      updateSkillSuggestions();
+    }
+    if (data.type === "mention-resolved" && pendingMention?.request === data.request) {
+      const { value, start, end } = pendingMention;
+      pendingMention = undefined;
+      question.readOnly = false;
+      if (data.tokens?.length && value === question.value) {
+        state.referenceTokens.push(...data.tokens);
+        question.focus();
+        question.setRangeText(data.tokens.join(" ") + " ", start, end, "end");
+        keepDraft();
+        renderSkillTokens();
+        requestContext();
+      }
+      updateSendButton();
+    }
     if (data.type === "workspace-skills" && data.request === skillRequest) {
       commandNames = new Set(data.commands.map(command => command.name));
       skillNames = new Set(data.skills.map(skill => skill.name));
-      if (data.request === skillMenu?.request) {
+      if (skillMenu?.marker !== "@" && data.request === skillMenu?.request) {
         skillMenu.skills = data.skills;
         skillMenu.commands = data.commands;
         updateSkillSuggestions();
@@ -1025,6 +1184,94 @@
   });
   get("keep-all").addEventListener("click", () => decideFiles(pendingFiles, false));
   get("undo-all").addEventListener("click", () => decideFiles(pendingFiles.filter(file => !file.conflict), true));
+  const composer = document.querySelector("form");
+  const uriTypes = ["application/vnd.code.uri-list", "text/uri-list", "resourceurls"];
+  for (const type of ["dragenter", "dragover"]) {
+    composer.addEventListener(type, event => {
+      if (!Array.from(event.dataTransfer.types).some(item => uriTypes.includes(item.toLowerCase()) || item === "text/plain" || item === "Files")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = "copy";
+      composer.classList.add("drop-active");
+    });
+  }
+  composer.addEventListener("dragleave", event => {
+    if (!composer.contains(event.relatedTarget)) composer.classList.remove("drop-active");
+  });
+  composer.addEventListener("drop", event => {
+    composer.classList.remove("drop-active");
+    const transfer = event.dataTransfer;
+    const list = transfer.getData(uriTypes[0]) || transfer.getData(uriTypes[1]);
+    let ids = list.split(/\r?\n/).filter(line => line && !line.startsWith("#"));
+    if (!ids.length && transfer.getData("resourceurls")) {
+      try {
+        const urls = JSON.parse(transfer.getData("resourceurls"));
+        if (Array.isArray(urls)) ids = urls.filter(url => typeof url === "string");
+      } catch { /* Fall back to the plain-text paths below. */ }
+    }
+    if (!ids.length) {
+      const paths = transfer.getData("text/plain").split(/\r?\n/).filter(Boolean);
+      if (!paths.length || !paths.every(path => /^(?:[a-z]:[\\/]|\/|\\\\|(?:file|vscode-remote):\/\/)/i.test(path))) {
+        if (transfer.files.length || !paths.length) {
+          event.preventDefault();
+          event.stopPropagation();
+          notice.textContent = "未收到工作区路径。可在文件树中右键选择「引用到 Prophet 对话」。";
+        }
+        return;
+      }
+      ids = paths;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (state?.busy || pendingMention) {
+      notice.textContent = "请等待当前操作完成后再拖入引用。";
+      return;
+    }
+    question.focus();
+    resolveReference({ kind: "drop", ids });
+  });
+  question.addEventListener("paste", async event => {
+    const files = Array.from(event.clipboardData?.items ?? [])
+      .filter(item => item.kind === "file" && item.type.startsWith("image/"))
+      .map(item => item.getAsFile()).filter(Boolean);
+    if (!files.length) return;
+    event.preventDefault();
+    if (!state || state.busy || readingImages) {
+      notice.textContent = "Wait for the current operation before attaching images.";
+      return;
+    }
+    if (files.some(file => !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type)
+      || !file.size || file.size > 5 * 1024 * 1024)) {
+      notice.textContent = "Paste PNG, JPEG, WebP or GIF images up to 5 MiB each.";
+      return;
+    }
+    const encodedSize = files.reduce((sum, file) => sum + 4 * Math.ceil(file.size / 3) + 32, 0);
+    if ((state.images ?? []).reduce((sum, url) => sum + url.length, encodedSize) > 28_000_000) {
+      notice.textContent = "Images exceed the 20 MiB message limit.";
+      return;
+    }
+    const conversation = state.conversation;
+    const editing = state.editing;
+    readingImages = true;
+    updateSendButton();
+    try {
+      const images = await Promise.all(files.map(file => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reader.onabort = () => reject(new Error("Could not read the clipboard image."));
+        reader.readAsDataURL(file);
+      })));
+      if (state.conversation === conversation && state.editing === editing && !state.busy) {
+        notice.textContent = "";
+        send("add-images", { images });
+      }
+    } catch (error) {
+      notice.textContent = error.message;
+    } finally {
+      readingImages = false;
+      updateSendButton();
+    }
+  });
   question.addEventListener("input", event => {
     keepDraft();
     requestContext(200);
@@ -1045,7 +1292,7 @@
     if (!skillMenu) return;
     const mention = skillMention();
     if (mention?.start !== skillMenu.start) closeSkillSuggestions();
-    else if (mention.query !== skillMenu.query) showSkillSuggestions(mention);
+    else if (mention.query !== skillMenu.query) updateSkillSuggestions();
   });
   skillMatches.addEventListener("mousedown", event => {
     if (event.target.closest("[data-skill-index]")) event.preventDefault();
@@ -1068,8 +1315,18 @@
   question.addEventListener("keydown", event => {
     // Chromium can report an IME confirmation as Enter even after composition ends.
     if (event.isComposing || event.keyCode === 229) return;
+    if (!event.shiftKey && question.selectionStart === question.selectionEnd
+      && (event.key === "Backspace" || event.key === "Delete")) {
+      const cursor = question.selectionStart;
+      const ref = referenceMatches(question.value, state?.referenceTokens).find(match =>
+        event.key === "Backspace" ? cursor > match.index && cursor <= match.index + match[0].length
+          : cursor >= match.index && cursor < match.index + match[0].length);
+      if (ref) {
+        question.setSelectionRange(ref.index, ref.index + ref[0].length);
+      }
+    }
     if (skillMenu && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      const count = skillMenu.matches.length + 1;
+      const count = skillMenu.matches.length + (manageSkills.hidden ? 0 : 1);
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -1078,9 +1335,14 @@
       }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
+        if (!count) return;
         const delta = event.key === "ArrowDown" ? 1 : -1;
         const start = skillMenu.selected < 0 && delta < 0 ? 0 : skillMenu.selected;
         highlightSkill((start + delta + count) % count, true);
+        return;
+      }
+      if (skillMenu.marker === "@" && !skillMenu.items && event.key === "Enter") {
+        event.preventDefault();
         return;
       }
       if (!(event.key === "Enter" && immediateCommand()) && skillMenu.selected >= 0 && (event.key === "Enter" || event.key === "Tab")) {

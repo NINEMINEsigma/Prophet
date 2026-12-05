@@ -4,8 +4,12 @@ import { python } from "@codemirror/lang-python";
 import { Annotation, Compartment, EditorState, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 import { Decoration, EditorView, keymap, WidgetType } from "@codemirror/view";
 import { basicSetup } from "codemirror";
+import i18n from "../../media/i18n.js";
 
 const vscode = acquireVsCodeApi();
+const t = (key, params) => i18n.t(key, params);
+i18n.setLanguage(document.documentElement.dataset.prophetLang);
+i18n.apply(document);
 const get = id => document.getElementById(id);
 const send = (type, fields) => vscode.postMessage({ type, ...fields });
 const remote = Annotation.define();
@@ -70,15 +74,16 @@ class ChangeWidget extends WidgetType {
     const toolbar = document.createElement("div");
     toolbar.className = "change-toolbar";
     const title = document.createElement("span");
-    title.textContent = block.conflict ? "Overlapping edits" : data.created ? "New file" : `Change ${index + 1} of ${data.blocks.length}`;
-    toolbar.append(title, reviewButton("✓", "Keep change", () => decision(false, index, data.revision)),
-      reviewButton("×", block.conflict ? "Overlapping edits prevent automatic undo" : "Undo change",
+    title.textContent = block.conflict ? t("review.conflict") : data.created ? t("review.newFile")
+      : t("review.changeOf", { index: index + 1, total: data.blocks.length });
+    toolbar.append(title, reviewButton("✓", t("review.keepChange"), () => decision(false, index, data.revision)),
+      reviewButton("×", block.conflict ? t("review.undoConflict") : t("review.undoChange"),
         () => decision(true, index, data.revision), block.conflict));
     group.append(toolbar);
     if (block.deletedLines.length) {
       const removed = document.createElement("div");
       removed.className = "removed-lines";
-      removed.setAttribute("aria-label", "Deleted lines");
+      removed.setAttribute("aria-label", t("review.deletedLines"));
       block.deletedLines.forEach((text, offset) => {
         const line = document.createElement("div");
         line.className = "removed-line";
@@ -184,7 +189,7 @@ function showState(data, keepQueue = false) {
     draft = view.state.doc.toString();
     queued = undefined;
     followUp = undefined;
-    announce("The file changed while you were editing. You can copy your unsynced draft.");
+    announce(t("review.draftChanged"));
   }
   const prior = current;
   current = data;
@@ -195,10 +200,14 @@ function showState(data, keepQueue = false) {
   if (queued) highlights = highlights.map(queued);
   if (!view) {
     view = new EditorView({ parent: get("editor"), state: EditorState.create({ doc: visible, extensions: [
-      keymap.of([{ key: "Mod-s", run: () => { afterEdits("save"); return true; } }]),
+      keymap.of([
+        { key: "Mod-s", run: () => { afterEdits("save"); return true; } },
+        { key: "Alt-ArrowUp", run: () => { navigate(false); return true; } },
+        { key: "Alt-ArrowDown", run: () => { navigate(true); return true; } },
+      ]),
       basicSetup, decorations, settings.of(editorSettings(data)), EditorView.updateListener.of(editorUpdated),
       EditorView.cspNonce.of(document.querySelector("meta[name=prophet-style-nonce]").content),
-      EditorView.contentAttributes.of({ "aria-label": "File contents", spellcheck: "false" }),
+      EditorView.contentAttributes.of({ "aria-label": t("review.editor.label"), spellcheck: "false" }),
     ] }) });
     view.scrollDOM.addEventListener("scroll", scheduleViewport, { passive: true });
   }
@@ -209,7 +218,7 @@ function showState(data, keepQueue = false) {
   const changes = visible.eq(view.state.doc) ? undefined : replaceDocument(view.state.doc.toString(), visible.toString());
   view.dispatch({ changes, effects, annotations: [remote.of(true), Transaction.addToHistory.of(false)] });
   get("filename").textContent = data.name;
-  get("summary").textContent = data.blocks.length ? `${data.blocks.length} pending` : "No pending changes";
+  get("summary").textContent = data.blocks.length ? t("review.summary.pending", { count: data.blocks.length }) : t("review.summary.none");
   for (const id of ["previous", "next", "keep", "native-diff"]) get(id).disabled = !data.blocks.length;
   get("undo").disabled = !data.blocks.length || data.blocks.some(block => block.conflict);
   if (!prior && data.blocks.length) {
@@ -308,7 +317,7 @@ window.addEventListener("message", ({ data }) => {
       draft = view.state.doc.toString();
       queued = undefined;
       followUp = undefined;
-      announce(`${data.failure ?? "The file changed while you were editing."} You can copy your unsynced draft.`);
+      announce(data.failure ? t("review.draftFailed", { failure: data.failure }) : t("review.draftChanged"));
     }
     showState(data.state, accepted);
     if (deferred && deferred.version > current.version) showState(deferred);
@@ -316,7 +325,21 @@ window.addEventListener("message", ({ data }) => {
     flush();
   } else if (data.type === "notice") announce(data.text);
   else if (data.type === "reveal" && view) reveal(data.line);
+  else if (data.type === "language") relabel(data.language);
 });
+
+function relabel(language) {
+  i18n.setLanguage(language);
+  document.documentElement.dataset.prophetLang = i18n.language;
+  document.documentElement.lang = i18n.language === "en" ? "en" : "zh-CN";
+  i18n.apply(document);
+  if (!view || !current) return;
+  get("summary").textContent = current.blocks.length
+    ? t("review.summary.pending", { count: current.blocks.length }) : t("review.summary.none");
+  let highlights = changeDecorations(current, confirmed);
+  if (queued) highlights = highlights.map(queued);
+  view.dispatch({ effects: draw.of(highlights), annotations: [remote.of(true), Transaction.addToHistory.of(false)] });
+}
 
 get("previous").addEventListener("click", () => navigate(false));
 get("next").addEventListener("click", () => navigate(true));

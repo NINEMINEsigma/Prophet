@@ -304,9 +304,16 @@ async function generateResponse(
     }
   };
 
-  const streamedSummaries = new Set<string>();
   const reasoning = (value: unknown) => {
     if (typeof value === "string" && value) options.onReasoning?.(value);
+  };
+  const shownReasoningParts = new Set<string>();
+  const reasoningPart = (key: string, value: unknown, delta = false) => {
+    if (typeof value !== "string" || !value) return;
+    const shown = shownReasoningParts.has(key);
+    // Keep deltas within a part contiguous, but never run separate summaries together.
+    if (!shown || delta) reasoning((!shown && shownReasoningParts.size ? "\n\n" : "") + value);
+    shownReasoningParts.add(key);
   };
   const finishResponses = (response: Record<string, unknown>, incomplete: boolean) => {
     if (recording && objects(response.output).some(item => item.type === "function_call" || item.type === "reasoning")) {
@@ -315,9 +322,7 @@ async function generateResponse(
     const needsText = !result;
     objects(response.output).forEach((item, i) => {
       if (item.type === "reasoning") {
-        objects(item.summary).forEach((part, j) => {
-          if (!streamedSummaries.has(i + "/" + j)) reasoning(part.text);
-        });
+        objects(item.summary).forEach((part, j) => reasoningPart(`${i}/${j}`, part.text));
       } else if (needsText) {
         for (const part of objects(item.content)) append(text(part.text) || text(part.refusal));
       }
@@ -368,10 +373,10 @@ async function generateResponse(
         break;
       }
       case "openai-responses":
-        if (kind === "response.reasoning_summary_text.delta" || kind === "response.reasoning_summary_text.done") {
-          const key = (data.output_index ?? 0) + "/" + (data.summary_index ?? 0);
-          if (kind.endsWith(".delta") || !streamedSummaries.has(key)) reasoning(data.delta ?? data.text);
-          streamedSummaries.add(key);
+        if (kind === "response.reasoning_summary_text.delta" || kind === "response.reasoning_summary_text.done"
+          || kind === "response.reasoning_summary_part.done") {
+          const key = `${data.output_index ?? 0}/${data.summary_index ?? 0}`;
+          reasoningPart(key, data.delta ?? data.text ?? asObject(data.part).text, kind.endsWith(".delta"));
         }
         if (kind === "response.output_text.delta" || kind === "response.refusal.delta") append(text(data.delta));
         if (kind === "response.completed" || kind === "response.incomplete") {
@@ -379,8 +384,12 @@ async function generateResponse(
         }
         break;
       case "anthropic":
-        if (kind === "content_block_start" && asObject(data.content_block).type === "thinking") reasoning(asObject(data.content_block).thinking);
-        if (kind === "content_block_delta" && asObject(data.delta).type === "thinking_delta") reasoning(asObject(data.delta).thinking);
+        if (kind === "content_block_start" && asObject(data.content_block).type === "thinking") {
+          reasoningPart(String(data.index ?? 0), asObject(data.content_block).thinking);
+        }
+        if (kind === "content_block_delta" && asObject(data.delta).type === "thinking_delta") {
+          reasoningPart(String(data.index ?? 0), asObject(data.delta).thinking, true);
+        }
         if (kind === "message_start") record(asObject(data.message).usage);
         if (kind === "content_block_start" && asObject(data.content_block).type === "text") {
           append(text(asObject(data.content_block).text));
@@ -475,8 +484,8 @@ async function generateResponse(
           case "anthropic":
             recording?.finishReason(data.stop_reason);
             if (objects(data.content).length) recording?.validResponse();
-            for (const item of objects(data.content)) {
-              if (item.type === "thinking") reasoning(item.thinking);
+            for (const [index, item] of objects(data.content).entries()) {
+              if (item.type === "thinking") reasoningPart(String(index), item.thinking);
               if (item.type === "text") append(text(item.text));
             }
             if (data.stop_reason === "max_tokens") stopReason = "length";

@@ -2,6 +2,10 @@
   "use strict";
   const vscode = acquireVsCodeApi();
   const get = id => document.getElementById(id);
+  // The citation test evaluates this file in a bare VM, so the shared string table may be absent.
+  const i18n = window.ProphetI18n ?? { t: key => key };
+  const t = (key, params) => i18n.t(key, params);
+  i18n.setLanguage?.(document.documentElement?.dataset?.prophetLang);
   const scroller = get("scroller");
   const turns = get("turns");
   const question = get("question");
@@ -93,8 +97,8 @@
     const scroll = followScroll();
     const total = usage ? usage.system + usage.tools + usage.conversation : 0;
     const percent = usage?.window ? total / usage.window * 100 : undefined;
-    const summary = percent === undefined ? "Context Usage" : `Context Usage · ${Math.round(percent)}% full`;
-    contextToggle.title = usage ? `${summary} · ~${tokenCount.format(total)} tokens` : summary;
+    const summary = percent === undefined ? t("chat.context.title") : t("chat.context.summary", { percent: Math.round(percent) });
+    contextToggle.title = usage ? `${summary} · ${t("chat.context.total", { total: tokenCount.format(total), capacity: "" })}` : summary;
     contextToggle.setAttribute("aria-label", contextToggle.title);
     contextToggle.classList.toggle("over-budget", Boolean(usage?.overBudget));
     get("context-ring").setAttribute("stroke-dasharray", `${Math.min(100, percent ?? 0)} 100`);
@@ -103,9 +107,9 @@
     contextBar.hidden = percent === undefined;
     const note = get("context-note");
     if (usage) {
-      get("context-percent").textContent = percent === undefined ? "Estimated" : `${Math.round(percent)}% full`;
+      get("context-percent").textContent = percent === undefined ? t("chat.context.estimated") : t("chat.context.percent", { percent: Math.round(percent) });
       const capacity = usage.window ? ` / ${tokenCount.format(usage.window)}` : "";
-      get("context-total").textContent = `~${tokenCount.format(total)}${capacity} tokens`;
+      get("context-total").textContent = t("chat.context.total", { total: tokenCount.format(total), capacity });
       const categories = ["system", "tools", "conversation"];
       categories.forEach((category, index) => {
         const count = usage[category];
@@ -114,11 +118,12 @@
         segment.hidden = !count;
         segment.style.width = `${100 * count / Math.max(usage.window ?? 0, total, 1)}%`;
       });
-      note.textContent = usage.overBudget ? "This input exceeds the model’s usable context window."
-        : usage.omittedTurns ? `${usage.omittedTurns} earlier ${usage.omittedTurns === 1 ? "turn" : "turns"} will be ${state.overflow === "summary" ? "summarized" : "excluded"} to fit the context window.`
-          : usage.window === undefined ? "Set a context window in Manage models to see the percentage." : "";
+      note.textContent = usage.overBudget ? t("chat.context.note.overBudget")
+        : usage.omittedTurns ? t("chat.context.note.omitted", { count: usage.omittedTurns,
+          action: t(state.overflow === "summary" ? "chat.context.action.summarized" : "chat.context.action.excluded") })
+          : usage.window === undefined ? t("chat.context.note.noWindow") : "";
     } else {
-      note.textContent = pending ? "Estimating context…" : "Context estimate unavailable.";
+      note.textContent = pending ? t("chat.context.note.estimating") : t("chat.context.note.unavailable");
     }
     note.hidden = !note.textContent;
     scroll();
@@ -178,7 +183,7 @@
   function referenceLink(token, turn) {
     const link = element("a", "selection-link", token);
     link.href = "#";
-    link.title = "Open reference";
+    link.title = t("chat.reference.open");
     link.addEventListener("mousedown", event => event.preventDefault());
     link.addEventListener("click", event => {
       event.preventDefault();
@@ -279,8 +284,9 @@
     }
     manageSkills.hidden = mention.marker === "@";
     if (mention.marker === "@") {
-      for (const [kind, heading] of [["up", "Location"], ["directory", "Current folder"], ["browse", "Folders"], ["conversation", "Conversation history"], ["file", "Files"]]) {
-        const items = kind === "up" && skillMenu.path?.length ? [{ kind, name: "‹ Back" }]
+      for (const [kind, heading] of [["up", t("chat.suggest.location")], ["directory", t("chat.suggest.folder")], ["browse", t("chat.suggest.browse")],
+        ["conversation", t("chat.suggest.conversation")], ["file", t("chat.suggest.file")]]) {
+        const items = kind === "up" && skillMenu.path?.length ? [{ kind, name: t("chat.suggest.back") }]
           : (skillMenu.items ?? []).filter(item => item.kind === kind);
         if (!items.length) continue;
         const node = group(heading);
@@ -293,32 +299,32 @@
           if (kind === "browse") {
             const attach = option(container, { kind: "directory", id: item.id });
             attach.classList.add("folder-reference");
-            attach.textContent = "引用";
-            attach.setAttribute("aria-label", "引用目录 " + item.name);
+            attach.textContent = t("chat.suggest.referenceFolder");
+            attach.setAttribute("aria-label", t("chat.suggest.referenceFolder.aria", { name: item.name }));
           }
           if (item.description) row.append(element("small", "skill-description", item.description));
         }
       }
     }
     if (matchingSkills.length) {
-      const node = group("Skills");
+      const node = group(t("chat.suggest.skills"));
       const visible = query || skillMenu.expanded ? matchingSkills : matchingSkills.slice(0, 3);
       for (const item of visible) addMatch(node, item, commands.some(command => command.name === item.name) ? "$" : mention.marker);
       if (visible.length < matchingSkills.length) {
         const more = option(node, { expand: true });
         more.classList.add("show-more");
-        more.textContent = `Show ${matchingSkills.length - visible.length} more`;
+        more.textContent = t("chat.suggest.more", { count: matchingSkills.length - visible.length });
       }
     }
     const matchingCommands = matching(commands);
     if (matchingCommands.length) {
-      const node = group("Commands");
+      const node = group(t("chat.suggest.commands"));
       for (const item of matchingCommands) addMatch(node, item, "/");
     }
     skillMenu.matches = matches;
     const status = get("skill-status");
     status.hidden = matches.length > 0;
-    status.textContent = (skills || skillMenu.items) ? "No matching suggestions." : "Loading suggestions…";
+    status.textContent = t((skills || skillMenu.items) ? "chat.suggest.none" : "chat.suggest.loading");
     skillMatches.hidden = !matches.length;
     skillMatches.replaceChildren(...groups);
     skillSuggestions.hidden = false;
@@ -400,9 +406,9 @@
     const list = get("pending-review-files");
     const focused = document.activeElement?.dataset?.reviewId;
     panel.hidden = files.length === 0;
-    get("pending-review-label").textContent = `Pending changes · ${files.length} ${files.length === 1 ? "file" : "files"}`;
+    get("pending-review-label").textContent = `${t("chat.pending.label")} · ${t(files.length === 1 ? "chat.pending.countOne" : "chat.pending.count", { count: files.length })}`;
     get("undo-all").disabled = files.every(file => file.conflict);
-    get("undo-all").title = files.some(file => file.conflict) ? "Undo files without conflicts" : "Undo all files";
+    get("undo-all").title = t(files.some(file => file.conflict) ? "chat.pending.undoAllSafe" : "chat.pending.undoAll");
     get("undo-all").setAttribute("aria-label", get("undo-all").title);
     list.replaceChildren(...files.map(file => {
       const { id, name, path, added, removed, conflict } = file;
@@ -411,7 +417,7 @@
       button.type = "button";
       button.title = path;
       button.dataset.reviewId = id;
-      button.setAttribute("aria-label", `Review ${path}, ${added} added and ${removed} removed`);
+      button.setAttribute("aria-label", t("chat.pending.file", { path, added, removed }));
       button.append(element("span", "pending-file-name", name),
         element("span", "pending-added", `+${added}`), element("span", "pending-removed", `−${removed}`));
       button.addEventListener("click", () => send("review-file", { id }));
@@ -444,7 +450,7 @@
     const button = element("button", `icon pending-${glyph}`);
     button.type = "button";
     button.disabled = undo && file.conflict;
-    button.title = button.disabled ? `Resolve overlapping edits before undoing ${file.path}` : `${undo ? "Undo" : "Keep"} changes in ${file.path}`;
+    button.title = button.disabled ? t("chat.pending.undoConflict", { path: file.path }) : t(undo ? "chat.pending.undo" : "chat.pending.keep", { path: file.path });
     button.setAttribute("aria-label", button.title);
     button.append(actionGlyph(glyph));
     button.addEventListener("click", () => decideFiles([file], undo));
@@ -585,7 +591,7 @@
       const path = /^\+\+\+ (?!\/dev\/null)(?:b\/)?([^\t\r\n]+)/m.exec(block)?.[1]
         ?? /^--- (?!\/dev\/null)(?:a\/)?([^\t\r\n]+)/m.exec(block)?.[1];
       const header = element("figcaption", "code-heading");
-      header.append(element("strong", "", name.join(" ") || path || "Diff"));
+      header.append(element("strong", "", name.join(" ") || path || t("chat.code.diff")));
       if (added) header.append(element("span", "added", "+" + added));
       if (removed) header.append(element("span", "removed", "−" + removed));
       card.append(header);
@@ -598,6 +604,32 @@
   }
 
   const markdown = window.markdownit({ html: false, breaks: true, linkify: true });
+  // Compressed summaries can be adjacent bold titles, soft breaks, or separate
+  // paragraphs. Group title-only paragraphs before parsing inline Markdown.
+  markdown.core.ruler.before("inline", "reasoning_steps", state => {
+    if (!state.env.reasoning || state.inlineMode) return;
+    const tokens = state.tokens;
+    const titlesAt = index => {
+      const open = tokens[index];
+      const inline = tokens[index + 1];
+      if (open?.type !== "paragraph_open" || open.level !== 0 || inline?.type !== "inline") return;
+      const content = inline.content.trim();
+      if (!/^(?:\*\*[^*\r\n]+\*\*\s*)+$/.test(content)) return;
+      return content.match(/\*\*[^*\r\n]+\*\*/g);
+    };
+    for (let start = 0; start < tokens.length;) {
+      const titles = titlesAt(start);
+      if (!titles) { start++; continue; }
+      let end = start + 3;
+      for (let next; (next = titlesAt(end)); end += 3) titles.push(...next);
+      if (titles.length < 2) { start = end; continue; }
+      const list = [];
+      state.md.block.parse(titles.map(title => `- ${title}`).join("\n"), state.md, state.env, list);
+      list[0].attrSet("class", "reasoning-steps");
+      tokens.splice(start, end - start, ...list);
+      start += list.length;
+    }
+  });
   const workspaceLink = /^(?!\/)[^\\:#?\s]+(?:#L[1-9]\d*(?:-L?[1-9]\d*)?)?$/i;
   const externalLink = /^(https?:\/\/|mailto:)/i;
 
@@ -679,10 +711,13 @@
   });
 
   const toolNames = {
-    list_files: "List files", search_text: "Search", read_file: "Read file", load_skill: "Load skill", workspace_symbols: "Find symbols",
-    diagnostics: "Check diagnostics", replace_text: "Edit file", create_file: "Create file", run_terminal: "Run command",
-    ask_user: "Ask user", update_plan: "Plan",
+    list_files: "chat.tool.list_files", search_text: "chat.tool.search_text", read_file: "chat.tool.read_file",
+    load_skill: "chat.tool.load_skill", workspace_symbols: "chat.tool.workspace_symbols", diagnostics: "chat.tool.diagnostics",
+    replace_text: "chat.tool.replace_text", create_file: "chat.tool.create_file", run_terminal: "chat.tool.run_terminal",
+    ask_user: "chat.tool.ask_user", update_plan: "chat.tool.update_plan", run_subagent: "chat.tool.run_subagent",
+    wait_subagent: "chat.tool.wait_subagent", read_conversation: "chat.tool.read_conversation",
   };
+  const toolLabel = name => Object.hasOwn(toolNames, name) ? t(toolNames[name]) : name;
 
   function toolText(text, label) {
     const pre = element("pre", "code", text);
@@ -698,14 +733,14 @@
   function editPreview(tool, args) {
     const lines = text => text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];
     let edit = tool.edit;
-    let label = args?.path || "Diff";
+    let label = args?.path || t("chat.code.diff");
     if (tool.name === "create_file" && typeof args?.content === "string") {
       edit = { startLine: 1, before: [], after: lines(args.content) };
     } else if (tool.name === "replace_text" && !edit && typeof args?.old_text === "string" && typeof args?.new_text === "string") {
       const startLine = /^Edited [^\r\n]+:(\d+)\./.exec(tool.output)?.[1];
       if (!startLine) return;
       edit = { startLine: Number(startLine), before: lines(args.old_text), after: lines(args.new_text) };
-      label = "Requested change";
+      label = t("chat.tool.requestedChange");
     }
     if (!edit) return;
     const { before, after, startLine } = edit;
@@ -725,7 +760,7 @@
     const card = codeCard([hunk, ...removed.map(text => "-" + text), ...added.map(text => "+" + text)].join("\n"), "diff " + label);
     const pre = card.querySelector("pre");
     pre.tabIndex = 0;
-    pre.setAttribute("aria-label", "File changes");
+    pre.setAttribute("aria-label", t("chat.tool.fileChanges.aria"));
     return card;
   }
 
@@ -733,7 +768,7 @@
     const [heading, ...lines] = output.split("\n");
     if (!lines.length || !/^\d+: /.test(lines[0])) return;
     const card = element("figure", "code-card");
-    const pre = toolText("", "File contents");
+    const pre = toolText("", t("chat.tool.fileContents.aria"));
     pre.classList.add("diff");
     const code = element("code");
     for (const line of lines) {
@@ -755,8 +790,8 @@
     if (!Array.isArray(steps) || !steps.length) return;
     const list = element("ul", "tool-plan");
     list.tabIndex = 0;
-    list.setAttribute("aria-label", "Plan steps");
-    const states = { complete: ["✓", "Complete"], in_progress: ["→", "In progress"], pending: ["○", "Pending"] };
+    list.setAttribute("aria-label", t("chat.tool.plan.aria"));
+    const states = { complete: ["✓", t("chat.plan.complete")], in_progress: ["→", t("chat.plan.inProgress")], pending: ["○", t("chat.plan.pending")] };
     for (const step of steps) {
       if (typeof step?.title !== "string" || !Object.hasOwn(states, step.status)) return;
       const [symbol, status] = states[step.status];
@@ -785,13 +820,13 @@
     let statusText;
     let body;
     let raw = false;
-    const heading = element("span", "", "Output");
+    const heading = element("span", "", t("chat.tool.output"));
     const request = element("div", "tool-section-content");
-    const outputHeader = element("div", "tool-section-header", "Output");
+    const outputHeader = element("div", "tool-section-header", t("chat.tool.output"));
     const output = element("div", "tool-section-content");
-    const toggle = element("button", "subtle tool-view-toggle", "Raw");
+    const toggle = element("button", "subtle tool-view-toggle", t("chat.tool.raw"));
     toggle.type = "button";
-    toggle.title = "Show raw request and output";
+    toggle.title = t("chat.tool.raw.title");
     toggle.setAttribute("aria-pressed", "false");
 
     function renderRequest() {
@@ -799,13 +834,13 @@
       const meta = element("div", "tool-request-meta");
       meta.append(element("code", "", current.name));
       if (current.request?.id) meta.append(element("span", "", current.request.id));
-      request.replaceChildren(meta, args ? toolText(args, "Request arguments")
-        : element("div", "tool-placeholder", args === undefined ? "Arguments unavailable" : "No argument text"));
+      request.replaceChildren(meta, args ? toolText(args, t("chat.tool.arguments"))
+        : element("div", "tool-placeholder", t(args === undefined ? "chat.tool.arguments.unavailable" : "chat.tool.arguments.empty")));
     }
 
     function renderOutput() {
       if (current.output === undefined || current.output === "") {
-        output.replaceChildren(element("div", "tool-placeholder", current.output === "" || current.status !== "running" ? "No output" : statusText));
+        output.replaceChildren(element("div", "tool-placeholder", current.output === "" || current.status !== "running" ? t("chat.tool.noOutput") : statusText));
         return;
       }
       let preview;
@@ -820,7 +855,7 @@
           }
         }
       }
-      output.replaceChildren(preview ?? toolText(current.output, "Tool output"));
+      output.replaceChildren(preview ?? toolText(current.output, t("chat.tool.output.aria")));
     }
 
     function renderBody() {
@@ -837,8 +872,8 @@
     toggle.addEventListener("click", () => {
       raw = !raw;
       toggle.setAttribute("aria-pressed", String(raw));
-      toggle.title = raw ? "Show formatted preview" : "Show raw request and output";
-      heading.textContent = raw ? "Request" : "Output";
+      toggle.title = t(raw ? "chat.tool.preview.title" : "chat.tool.raw.title");
+      heading.textContent = t(raw ? "chat.tool.request" : "chat.tool.output");
       request.hidden = outputHeader.hidden = !raw;
       if (raw) renderRequest();
       renderOutput();
@@ -846,12 +881,13 @@
     node.addEventListener("toggle", renderBody);
 
     function update(tool, running) {
-      const message = tool.status === "running" ? (running ? "Running…" : "Interrupted") : tool.status === "failed" ? "Failed" : "Done";
+      const message = tool.status === "running" ? t(running ? "chat.tool.status.running" : "chat.tool.status.interrupted")
+        : tool.status === "failed" ? t("chat.tool.status.failed") : t("chat.tool.status.complete");
       const requestChanged = current?.request?.arguments !== tool.request?.arguments || current?.request?.id !== tool.request?.id;
       const outputChanged = requestChanged || current?.output !== tool.output || statusText !== message;
       current = tool;
       statusText = message;
-      const label = Object.hasOwn(toolNames, tool.name) ? toolNames[tool.name] : tool.name;
+      const label = toolLabel(tool.name);
       if (name.textContent !== label) name.textContent = label;
       if (title.textContent !== tool.title) title.textContent = title.title = tool.title;
       if (status.textContent !== message) {
@@ -868,11 +904,42 @@
     return { node, update };
   }
 
-  function renderTimeline(list, timeline, activity, running) {
+  function completedToolChain(timeline, status) {
+    if (status !== "complete") return;
+    const end = timeline.findLastIndex(part => part.kind === "tool") + 1;
+    // Keep the final response (and any reasoning that follows the last tool) visible.
+    if (!end || !timeline.slice(end).some(part => part.kind === "text" && part.text.trim())) return;
+    return { end, count: timeline.filter(part => part.kind === "tool").length };
+  }
+
+  function placeTimelineNode(parent, node, previous) {
+    const next = previous ? previous.nextElementSibling : parent.firstElementChild;
+    if (node !== next) parent.insertBefore(node, next);
+  }
+
+  function renderTimeline(list, timeline, activity, running, status) {
+    const fold = completedToolChain(timeline, status);
+    if (fold && !list.chain) {
+      const node = element("details", "tool-chain");
+      const summary = element("summary");
+      const count = element("span", "tool-chain-count");
+      const body = element("div", "reply-timeline tool-chain-body");
+      summary.append(element("strong", "", t("chat.tool.chain")), count);
+      node.append(summary, body);
+      list.chain = { node, body, count };
+    }
+    const chain = fold && list.chain;
+    let outer = null;
+    let inner = null;
+    if (chain) {
+      chain.count.textContent = t(fold.count === 1 ? "chat.tool.chain.one" : "chat.tool.chain.count", { count: fold.count });
+      placeTimelineNode(list.node, chain.node, outer);
+      outer = chain.node;
+    }
     timeline.forEach((part, index) => {
       let entry = list.entries[index];
       if (!entry || entry.kind !== part.kind) {
-        for (const old of list.entries.splice(index)) old.node.remove();
+        for (const old of list.entries.splice(index)) old?.node.remove();
         if (part.kind === "tool") {
           const tool = activity[part.index];
           if (!tool) return;
@@ -882,23 +949,40 @@
           entry = { kind: part.kind, node, card };
         } else if (part.kind === "reasoning") {
           const node = element("details", "reasoning");
-          const body = element("div", "reasoning-text");
-          node.append(element("summary", "", "Reasoning"), body);
-          entry = { kind: part.kind, node, body };
+          const body = element("div", "answer reasoning-text");
+          node.append(element("summary", "", t("chat.reasoning")), body);
+          let rendered;
+          const render = () => {
+            if (!node.open || rendered === entry.text) return;
+            rendered = entry.text;
+            body.innerHTML = markdown.render(rendered, { reasoning: true });
+          };
+          entry = { kind: part.kind, node, text: "", render };
+          node.addEventListener("toggle", render);
         } else {
           entry = { kind: part.kind, node: element("div", "answer") };
         }
-        list.entries.push(entry);
-        list.node.append(entry.node);
+        list.entries[index] = entry;
+      }
+      if (chain && index < fold.end) {
+        placeTimelineNode(chain.body, entry.node, inner);
+        inner = entry.node;
+      } else {
+        placeTimelineNode(list.node, entry.node, outer);
+        outer = entry.node;
       }
       if (part.kind === "tool") entry.card.update(activity[part.index], running);
       else if (entry.text !== part.text) {
-        if (part.kind === "reasoning") entry.body.textContent = part.text;
-        else formatAnswer(entry.node, part.text);
         entry.text = part.text;
+        if (part.kind === "reasoning") entry.render();
+        else formatAnswer(entry.node, part.text);
       }
     });
-    for (const old of list.entries.splice(timeline.length)) old.node.remove();
+    for (const old of list.entries.splice(timeline.length)) old?.node.remove();
+    if (!chain && list.chain) {
+      list.chain.node.remove();
+      delete list.chain;
+    }
   }
 
   function renderImages(container, images, editable = false) {
@@ -908,12 +992,12 @@
       const item = element("div", "chat-image");
       const image = document.createElement("img");
       image.src = url;
-      image.alt = `Attached image ${index + 1}`;
+      image.alt = t("chat.image.alt", { index: index + 1 });
       item.append(image);
       if (editable) {
         const remove = element("button", "image-remove", "×");
         remove.type = "button";
-        remove.title = `Remove image ${index + 1}`;
+        remove.title = t("chat.image.remove", { index: index + 1 });
         remove.setAttribute("aria-label", remove.title);
         remove.disabled = state.busy;
         remove.addEventListener("click", () => {
@@ -928,7 +1012,7 @@
 
   function renderTurns() {
     const scroll = followScroll();
-    const inspect = document.activeElement?.closest(".tool") ? document.activeElement : undefined;
+    const inspect = document.activeElement?.closest(".tool, .tool-chain, .reasoning") ? document.activeElement : undefined;
     const cards = [];
     const head = state.turns.at(-1)?.id;
     const ids = new Set(state.turns.map(turn => turn.id));
@@ -957,8 +1041,8 @@
       }
       if (!state.busy && !state.editing) {
         const actions = element("div", "prompt-actions");
-        actions.append(turnAction("Edit message", "pencil", "edit", turn, head),
-          turnAction(turn.id === head ? "Withdraw to draft" : "Rewind to this message", "rewind", "rewind", turn, head));
+        actions.append(turnAction(t("chat.msg.edit"), "pencil", "edit", turn, head),
+          turnAction(t(turn.id === head ? "chat.msg.withdraw" : "chat.msg.rewind"), "rewind", "rewind", turn, head));
         prompt.append(actions);
       }
       const reply = element("div", "reply");
@@ -966,24 +1050,24 @@
       meta.append(element("strong", "model-label", turn.modelLabel));
       const running = turn.status === "running" && turn.id === state.activeTurn;
       const status = {
-        running: running ? (turn.answer ? "Streaming…" : "Waiting for model…") : "Interrupted",
-        cancelled: "Stopped",
-        failed: "Failed",
-        interrupted: "Interrupted",
+        running: running ? t(turn.answer ? "chat.status.streaming" : "chat.status.waiting") : t("chat.status.interrupted"),
+        cancelled: t("chat.status.cancelled"),
+        failed: t("chat.status.failed"),
+        interrupted: t("chat.status.interrupted"),
       }[turn.status];
       const statusLabel = element("span", "status", status);
       if (status) meta.append(statusLabel);
       if (turn.hasCalls && !running) {
-        const calls = element("button", "subtle", "Calls");
+        const calls = element("button", "subtle", t("chat.msg.calls"));
         calls.type = "button";
-        calls.setAttribute("aria-label", "View model calls for this reply");
+        calls.setAttribute("aria-label", t("chat.msg.calls.aria"));
         calls.addEventListener("click", () => send("model-calls", { id: turn.id }));
         meta.append(calls);
       }
       if (turn.answer && !running) {
-        const copy = element("button", "subtle", "Copy");
+        const copy = element("button", "subtle", t("chat.msg.copy"));
         copy.type = "button";
-        copy.setAttribute("aria-label", "Copy reply");
+        copy.setAttribute("aria-label", t("chat.msg.copy.aria"));
         copy.addEventListener("click", () => send("copy", { id: turn.id }));
         meta.append(copy);
       }
@@ -994,7 +1078,7 @@
       }
       const activity = turn.activity ?? [];
       const timeline = turn.timeline ?? [...activity.map((_, index) => ({ kind: "tool", index })), { kind: "text", text: turn.answer }];
-      renderTimeline(list, timeline, activity, running);
+      renderTimeline(list, timeline, activity, running, turn.status);
       if (running) liveAnswers.set(turn.id, { list, statusLabel, activity });
       reply.append(meta, list.node);
       if (turn.error) reply.append(element("p", turn.status === "complete" ? "status" : "error", turn.error));
@@ -1002,7 +1086,10 @@
       cards.push(card);
     }
     turns.replaceChildren(...cards);
-    if (inspect?.isConnected) inspect.focus({ preventScroll: true });
+    if (inspect?.isConnected) {
+      const collapsed = inspect.closest(".tool-chain:not([open])");
+      (collapsed?.firstElementChild ?? inspect).focus({ preventScroll: true });
+    }
     scroll();
   }
 
@@ -1023,7 +1110,7 @@
       const close = element("button", "tab-close", "×");
       close.type = "button";
       close.disabled = tab.busy;
-      close.title = tab.busy ? "Stop response to close tab" : `Close tab: ${tab.title}`;
+      close.title = tab.busy ? t("chat.tab.closeBusy") : t("chat.tab.close", { title: tab.title });
       close.setAttribute("aria-label", close.title);
       close.addEventListener("click", () => send("close-tab", { id: tab.id }));
       item.append(button, close);
@@ -1080,28 +1167,24 @@
     }
     if (changed || wasBusy !== state.busy || wasEditing !== state.editing || state.accepted
       || typeof state.draft === "string" || state.turns.length !== previousTurns?.length
-      || state.turns.some((turn, index) => turn.id !== previousTurns[index]?.id)) renderTurns();
+      || state.turns.some((turn, index) => turn.id !== previousTurns[index]?.id || turn.status !== previousTurns[index].status)) renderTurns();
     if (changed) scroller.scrollTop = scroller.scrollHeight;
     const configured = state.models.length > 0;
     const selected = state.models.find(profile => profile.id === state.selected);
-    get("model-label").textContent = selected?.label ?? "Choose a model";
+    get("model-label").textContent = selected?.label ?? t("chat.composer.modelChoose");
     model.title = selected?.label ?? "";
-    model.setAttribute("aria-label", selected ? "Chat model: " + selected.label : "Chat model");
-    get("empty").hidden = Boolean(state.turns.length);
-    question.placeholder = state.turns.length ? "Add a follow-up · @ to reference" : "Ask about your code… · @ to reference";
-    get("welcome").textContent = configured ? "What are you working on?" : "Connect a model";
-    get("hint").textContent = configured
-      ? "Ask a question or attach a selection from the editor."
-      : "Add an API endpoint and model to start your first conversation.";
-    get("setup").hidden = configured;
+    model.setAttribute("aria-label", selected ? t("chat.composer.modelLabel", { label: selected.label }) : t("chat.composer.model"));
+    const hasTurns = state.turns.length > 0;
+    get("empty").hidden = configured || hasTurns;
+    question.placeholder = t(hasTurns ? "chat.composer.placeholderFollowUp" : "chat.composer.placeholder");
     get("earlier").hidden = !state.hasEarlier;
     get("earlier").disabled = state.busy;
     renderImages(get("draft-images"), state.images, true);
     attachment.hidden = !state.attachment;
     attachment.querySelector("span").textContent = state.attachment ?? "";
     get("editing").hidden = !state.editing;
-    get("send").title = state.editing ? "Resend edited message (Enter)" : "Send message (Enter)";
-    get("send").setAttribute("aria-label", state.editing ? "Resend edited message" : "Send message");
+    get("send").title = t(state.editing ? "chat.composer.resend" : "chat.composer.send");
+    get("send").setAttribute("aria-label", t(state.editing ? "chat.composer.resendLabel" : "chat.composer.sendLabel"));
     for (const button of get("overflow").children) {
       button.setAttribute("aria-pressed", String(button.dataset.value === state.overflow));
       button.disabled = state.busy;
@@ -1123,7 +1206,7 @@
     updateSendButton();
     get("stop").hidden = !state.busy;
     if (state.accepted || typeof state.draft === "string"
-      || (wasBusy && !state.busy && !document.activeElement?.closest(".tool"))) question.focus();
+      || (wasBusy && !state.busy && !document.activeElement?.closest(".tool, .tool-chain, .reasoning"))) question.focus();
   }
 
   window.addEventListener("message", ({ data }) => {
@@ -1176,8 +1259,8 @@
       const live = liveAnswers.get(data.turn);
       if (data.activity) live.activity = data.activity;
       live.statusLabel.textContent = data.type === "activity"
-        ? (live.activity.some(tool => tool.status === "running") ? "Using tools…" : "Waiting for model…")
-        : (data.timeline.at(-1)?.kind === "reasoning" ? "Reasoning…" : "Streaming…");
+        ? t(live.activity.some(tool => tool.status === "running") ? "chat.status.tools" : "chat.status.waiting")
+        : t(data.timeline.at(-1)?.kind === "reasoning" ? "chat.status.reasoning" : "chat.status.streaming");
       renderTimeline(live.list, data.timeline, live.activity, true);
       scroll();
     }
@@ -1229,7 +1312,7 @@
         if (transfer.files.length || !paths.length) {
           event.preventDefault();
           event.stopPropagation();
-          notice.textContent = "未收到工作区路径。可在文件树中右键选择「引用到 Prophet 对话」。";
+          notice.textContent = t("chat.notice.dropNoPath");
         }
         return;
       }
@@ -1238,7 +1321,7 @@
     event.preventDefault();
     event.stopPropagation();
     if (state?.busy || pendingMention) {
-      notice.textContent = "请等待当前操作完成后再拖入引用。";
+      notice.textContent = t("chat.notice.dropBusy");
       return;
     }
     question.focus();
@@ -1251,17 +1334,17 @@
     if (!files.length) return;
     event.preventDefault();
     if (!state || state.busy || readingImages) {
-      notice.textContent = "Wait for the current operation before attaching images.";
+      notice.textContent = t("chat.notice.imageBusy");
       return;
     }
     if (files.some(file => !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type)
       || !file.size || file.size > 5 * 1024 * 1024)) {
-      notice.textContent = "Paste PNG, JPEG, WebP or GIF images up to 5 MiB each.";
+      notice.textContent = t("chat.notice.imageFormat");
       return;
     }
     const encodedSize = files.reduce((sum, file) => sum + 4 * Math.ceil(file.size / 3) + 32, 0);
     if ((state.images ?? []).reduce((sum, url) => sum + url.length, encodedSize) > 28_000_000) {
-      notice.textContent = "Images exceed the 20 MiB message limit.";
+      notice.textContent = t("chat.notice.imageTooLarge");
       return;
     }
     const conversation = state.conversation;
@@ -1272,7 +1355,7 @@
       const images = await Promise.all(files.map(file => new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(reader.result);
-        reader.onerror = reader.onabort = () => reject(new Error("Could not read the clipboard image."));
+        reader.onerror = reader.onabort = () => reject(new Error(t("chat.notice.imageRead")));
         reader.readAsDataURL(file);
       })));
       if (state.conversation === conversation && state.editing === editing && !state.busy) {

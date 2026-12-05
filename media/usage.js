@@ -1,6 +1,9 @@
 "use strict";
 
 const UsageView = (() => {
+  const i18n = window.ProphetI18n ?? { language: "zh", setLanguage: () => "zh", apply() {}, t: key => key };
+  const t = (key, params) => i18n.t(key, params);
+  const list = items => items.join(i18n.language === "en" ? ", " : "，");
   const ns = "http://www.w3.org/2000/svg";
   const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
   const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
@@ -53,12 +56,13 @@ const UsageView = (() => {
     const columns = Math.ceil((ordered[0]?.requests ?? 0) / unit);
     const step = Math.min(9, 218 / Math.max(1, columns));
     const left = 76;
-    const svg = chart(ordered.map(group => `${labels[group.kind]} ${count(group.requests)} 次请求`).join("，"), 182);
+    const svg = chart(list(ordered.map(group => t("settings.usage.aria.requests",
+      { name: labels[group.kind] ?? group.kind, count: count(group.requests) }))), 182);
     for (const [index, group] of ordered.entries()) {
       const y = 18 + (index + 0.5) * 144 / ordered.length;
       const name = labels[group.kind] ?? group.kind;
       const row = svgNode(svg, "g");
-      svgNode(row, "title", {}, `${name} · ${count(group.requests)} 次请求`);
+      svgNode(row, "title", {}, t("settings.usage.aria.requests", { name, count: count(group.requests) }));
       svgNode(row, "text", { x: 2, y: y + 1, class: "usage-axis-label" }, name);
       svgNode(row, "line", { x1: left, y1: y + 7, x2: 294, y2: y + 7, class: "usage-rail" });
       for (let tick = 0; tick < Math.ceil(group.requests / unit); tick++) {
@@ -76,7 +80,8 @@ const UsageView = (() => {
     const baseline = 147;
     const maximum = Math.max(0, ...groups.map(group => (group.input ?? 0) + (group.output ?? 0)));
     const pitch = Math.min(8, 113 / Math.max(1, Math.ceil(maximum / unit)));
-    const caption = groups.map(group => `${labels[group.kind] ?? group.kind} · 输入 ${count(group.input)} · 输出 ${count(group.output)}`).join("，");
+    const caption = list(groups.map(group => t("settings.usage.aria.tokens",
+      { name: labels[group.kind] ?? group.kind, input: count(group.input), output: count(group.output) })));
     const svg = chart(caption, 182);
     svgNode(svg, "line", { x1: 8, y1: baseline + 6, x2: 372, y2: baseline + 6, class: "usage-rail" });
     for (const [index, group] of groups.entries()) {
@@ -84,7 +89,8 @@ const UsageView = (() => {
       const name = labels[group.kind] ?? group.kind;
       const total = (group.input ?? 0) + (group.output ?? 0);
       const column = svgNode(svg, "g");
-      svgNode(column, "title", {}, `${name} · 输入 ${count(group.input)} · 输出 ${count(group.output)} Token`);
+      svgNode(column, "title", {}, t("settings.usage.aria.tokensTitle",
+        { name, input: count(group.input), output: count(group.output) }));
       let start = 0;
       for (const [className, value] of [["usage-ink", group.input], ["usage-muted-ink", group.output]]) {
         if (!value) continue;
@@ -113,11 +119,13 @@ const UsageView = (() => {
       rate: row.requests ? row.completed / row.requests : undefined,
     }));
     const height = Math.max(108, values.length * 44 + 20);
-    const svg = chart(values.map(({ name, rate }) => `${name} ${rate === undefined ? "暂无完成率" : percent.format(rate)}`).join("，"), height);
+    const svg = chart(list(values.map(({ name, rate }) => t("settings.usage.aria.rate",
+      { name, rate: rate === undefined ? t("settings.usage.noRate") : percent.format(rate) }))), height);
     for (const [index, value] of values.entries()) {
       const y = 10 + (index + 0.5) * (height - 20) / values.length;
       const group = svgNode(svg, "g");
-      svgNode(group, "title", {}, `${value.name} · ${count(value.completed)} / ${count(value.requests)} 次请求完成`);
+      svgNode(group, "title", {}, t("settings.usage.aria.rateTitle",
+        { name: value.name, completed: count(value.completed), requests: count(value.requests) }));
       svgNode(group, "text", { x: 3, y: y - 2, class: "usage-axis-label" }, value.name);
       const track = [];
       const filled = [];
@@ -139,15 +147,19 @@ const UsageView = (() => {
   function latencyChart(rows, labels, maximum, unit) {
     const baseline = 144;
     const step = Math.min(8, 108 / Math.max(1, Math.ceil(maximum / unit)));
-    const summary = rows.map(row => `${labels[row.kind] ?? row.kind} · ${row.avgDuration == null ? "缺少耗时" : duration(row.avgDuration)}`);
-    const svg = chart(summary.join("，"), 178);
+    const summary = rows.map(row => t("settings.usage.aria.latency", {
+      name: labels[row.kind] ?? row.kind,
+      duration: row.avgDuration == null ? t("settings.usage.noDuration") : duration(row.avgDuration),
+    }));
+    const svg = chart(list(summary), 178);
     svgNode(svg, "line", { x1: 9, y1: baseline + 5, x2: 371, y2: baseline + 5, class: "usage-rail" });
     for (const [index, row] of rows.entries()) {
       const x = 12 + (index + 0.5) * 356 / rows.length;
       const name = labels[row.kind] ?? row.kind;
       const steps = Math.ceil((row.avgDuration ?? 0) / unit);
       const group = svgNode(svg, "g");
-      svgNode(group, "title", {}, `${name} · ${row.avgDuration == null ? "暂无耗时记录" : `${count(row.avgDuration)} ms`}`);
+      svgNode(group, "title", {}, row.avgDuration == null ? `${name} · ${t("settings.usage.noDurationRecord")}`
+        : t("settings.usage.aria.latencyTitle", { name, ms: count(row.avgDuration) }));
       for (let rung = 0; rung < steps; rung++) {
         const y = baseline - rung * step;
         const width = 36 * Math.min(1, (row.avgDuration - rung * unit) / unit);
@@ -163,10 +175,16 @@ const UsageView = (() => {
   function detailFigure(title, subtitle, graphic) {
     const figure = element("figure", undefined, "usage-chart");
     const caption = element("figcaption");
-    caption.append(element("h3", title));
+    const heading = element("h3");
+    const label = element("span", title);
+    label.tabIndex = 0;
+    label.dataset.tooltip = "usage-local-source";
+    label.setAttribute("aria-describedby", "usage-local-source");
+    heading.append(label);
+    caption.append(heading);
     if (subtitle) caption.append(element("p", subtitle));
     if (graphic.classList.contains("usage-plot")) graphic.classList.add("usage-revealed");
-    figure.append(caption, graphic, element("p", "来源 · Prophet 本地用量", "usage-source"));
+    figure.append(caption, graphic);
     return figure;
   }
 
@@ -222,7 +240,7 @@ const UsageView = (() => {
       if (!this.models.has(this.selected)) this.selected = "";
       this.closePicker(this.options.contains(document.activeElement));
       this.options.replaceChildren(...["", ...this.models.keys()].map(model => {
-        const option = element("button", model || "全部模型", "usage-option");
+        const option = element("button", model || t("settings.usage.allModels"), "usage-option");
         option.type = "button";
         option.tabIndex = -1;
         option.value = model;
@@ -237,7 +255,7 @@ const UsageView = (() => {
     }
 
     syncPicker() {
-      this.get("usage-model-label").textContent = this.selected || "全部模型";
+      this.get("usage-model-label").textContent = this.selected || t("settings.usage.allModels");
       for (const option of this.options.children) option.setAttribute("aria-selected", String(option.value === this.selected));
     }
 
@@ -285,17 +303,18 @@ const UsageView = (() => {
       const { requests, completed, tokens } = totals(rows);
       this.get("usage-requests").textContent = count(requests);
       this.get("usage-completion").textContent = requests ? percent.format(completed / requests) : "—";
-      this.get("usage-completed").textContent = `${count(completed)} 次请求完成`;
+      this.get("usage-completed").textContent = t("settings.usage.completed", { count: count(completed) });
       this.get("usage-tokens").textContent = count(tokens);
       const requestUnit = axisUnit(Math.max(0, ...groups.map(group => group.requests)), 42);
       const tokenUnit = axisUnit(Math.max(0, ...groups.map(group => (group.input ?? 0) + (group.output ?? 0))), 25);
-      this.get("usage-request-unit").textContent = `每刻代表 ${count(requestUnit)} 次请求${requestUnit > 1 ? " · 余量按比例" : ""}`;
-      this.get("usage-token-unit").textContent = `每档 ${count(tokenUnit)} Token`;
+      this.get("usage-request-unit").textContent = t(requestUnit > 1 ? "settings.usage.requestUnit.partial" : "settings.usage.requestUnit",
+        { count: count(requestUnit) });
+      this.get("usage-token-unit").textContent = t("settings.usage.tokenUnit", { count: count(tokenUnit) });
       this.showChart("usage-request-chart", requestsChart(groups, this.labels, requestUnit));
       if (tokens === undefined) {
         const empty = document.createElement("p");
         empty.className = "usage-chart-empty";
-        empty.textContent = "当前筛选范围内尚无已报告的 Token。";
+        empty.textContent = t("settings.usage.noTokens");
         this.get("usage-token-unit").textContent = "";
         this.showChart("usage-token-chart", empty);
       } else {
@@ -321,24 +340,26 @@ const UsageView = (() => {
         const summary = element("summary");
         const { requests, completed, tokens } = totals(rows);
         const facts = element("span", undefined, "usage-model-metrics");
-        facts.append(element("span", `${count(requests)} 次请求`),
-          element("span", requests ? `${percent.format(completed / requests)} 完成` : "暂无完成率"),
-          element("span", tokens == null ? "暂无 Token 用量" : `${count(tokens)} Token`));
+        facts.append(element("span", t("settings.usage.model.requests", { count: count(requests) })),
+          element("span", requests ? t("settings.usage.model.rate", { rate: percent.format(completed / requests) })
+            : t("settings.usage.model.noRate")),
+          element("span", tokens == null ? t("settings.usage.model.noTokens") : `${count(tokens)} Token`));
         summary.append(element("strong", name), facts);
         const body = element("div", undefined, "usage-model-body");
         const charts = element("div", undefined, "usage-charts usage-model-charts");
         const precise = element("details", undefined, "usage-precise-details");
-        precise.append(element("summary", "查看精确数值"), this.detailTable(name, rows));
+        precise.append(element("summary", t("settings.usage.precise")), this.detailTable(name, rows));
         body.append(charts, precise);
         section.append(summary, body);
         const populateCharts = () => {
           if (charts.firstElementChild) return;
           const hasDuration = rows.some(row => row.avgDuration != null);
           charts.append(
-            detailFigure("各功能的完成率", "每刻代表 1 个百分点 · 完成请求 ÷ 已记录请求", completionChart(rows, this.labels)),
-            detailFigure("各功能的平均耗时", hasDuration ? `每档 ${duration(durationUnit)} · 所有模型使用同一刻度` : "",
+            detailFigure(t("settings.usage.rateChart"), t("settings.usage.rateChart.unit"), completionChart(rows, this.labels)),
+            detailFigure(t("settings.usage.latencyChart"),
+              hasDuration ? t("settings.usage.latencyChart.unit", { duration: duration(durationUnit) }) : "",
               hasDuration ? latencyChart(rows, this.labels, maxDuration, durationUnit)
-                : element("p", "当前模型的请求尚未记录耗时。", "usage-chart-empty")),
+                : element("p", t("settings.usage.noLatency"), "usage-chart-empty")),
           );
         };
         section.open = Boolean(this.selected) || this.models.size === 1 || this.expanded.has(name);
@@ -356,7 +377,8 @@ const UsageView = (() => {
 
     detailTable(model, rows) {
       const content = this.get("usage-detail-table").content.cloneNode(true);
-      content.querySelector("table").setAttribute("aria-label", `${model} 按功能汇总的用量`);
+      i18n.apply(content);
+      content.querySelector("table").setAttribute("aria-label", t("settings.usage.model.table", { model }));
       const body = content.querySelector("tbody");
       for (const row of rows) {
         const entry = document.createElement("tr");

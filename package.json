@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.2.42",
+  "version": "0.2.60",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,
@@ -24,7 +24,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Chat is available. Agent tools, workspace rules, workspace skills, editor context, inline completions and Git diff analysis require a trusted workspace."
+      "description": "Chat is available. Agent tools, workspace prompts, workspace skills, editor context, inline completions and Git diff analysis require a trusted workspace."
     }
   },
   "scripts": {
@@ -191,18 +191,6 @@
           "scope": "application",
           "description": "Absolute path for Prophet's SQLite database. Leave blank to use VS Code extension storage. Reload the window after changing this."
         },
-        "prophet.systemPrompt": {
-          "type": "string",
-          "default": "",
-          "scope": "application",
-          "description": "Additional instructions to append to Prophet's IDE agent prompt."
-        },
-        "prophet.useWorkspaceRules": {
-          "type": "boolean",
-          "default": false,
-          "scope": "application",
-          "description": "Include .prophet/rules.md from the selected trusted workspace folder in chat requests."
-        },
         "prophet.agent.autoApproveTerminal": {
           "type": "boolean",
           "default": false,
@@ -239,6 +227,14 @@
           "scope": "application",
           "description": "Default for detailed call logging until changed in Prophet Settings. Payloads can include prompts and workspace content.",
           "deprecationMessage": "Set detailed logging under Prophet Settings → Model Calls."
+        },
+        "prophet.ui.language": {
+          "type": "string",
+          "enum": ["auto", "zh-cn", "en"],
+          "enumDescriptions": ["Follow the VS Code display language", "简体中文", "English"],
+          "default": "auto",
+          "scope": "application",
+          "description": "Language for Prophet's chat, settings and review interfaces."
         },
         "prophet.inline.enabled": {
           "type": "boolean",

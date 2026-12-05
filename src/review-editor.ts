@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import * as vscode from "vscode";
+import { language, t } from "./i18n";
 import { asObject } from "./models";
 import type { ReviewBlock } from "./review-diff";
 
@@ -22,7 +23,7 @@ export function activeReviewUri() {
 }
 
 function position(document: vscode.TextDocument, value: unknown) {
-  if (!Array.isArray(value) || value.length !== 2) throw new Error("Invalid editor position.");
+  if (!Array.isArray(value) || value.length !== 2) throw new Error(t("review.error.invalidPosition"));
   const [line, character] = value;
   if (!Number.isSafeInteger(line) || !Number.isSafeInteger(character) || line < 0 || line >= document.lineCount
     || character < 0 || character > document.lineAt(line).text.length) throw new Error("Invalid editor position.");
@@ -68,6 +69,10 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
     }
   }
 
+  reload() {
+    for (const session of this.sessions) this.post(session, { type: "language", language: language() });
+  }
+
   refresh(uri: vscode.Uri) {
     for (const session of this.sessions) {
       if (session.document.uri.toString() === uri.toString()) this.postState(session);
@@ -105,7 +110,7 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
     this.sessions.add(session);
     const messages = webview.onDidReceiveMessage(value => {
       void this.receive(session, value).catch(error => {
-        this.post(session, { type: "notice", text: error instanceof Error ? error.message : "Prophet could not complete the action." });
+        this.post(session, { type: "notice", text: error instanceof Error ? error.message : t("review.error.failed") });
         this.postState(session);
       });
     });
@@ -122,23 +127,24 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
       trust.dispose();
       folders.dispose();
     });
+    const ui = language();
     webview.html = `<!doctype html>
-      <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+      <html lang="${ui === "en" ? "en" : "zh-CN"}" data-prophet-lang="${ui}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <meta name="prophet-style-nonce" content="${nonce}">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
       <link rel="stylesheet" href="${style}"><script defer nonce="${nonce}" src="${script}"></script>
-      <title>Prophet Inline Review</title></head><body>
-      <header class="review-toolbar" aria-label="File review actions">
+      <title>${t("review.page.title")}</title></head><body>
+      <header class="review-toolbar" aria-label="${t("review.toolbar.label")}" data-i18n-aria="review.toolbar.label">
         <strong id="filename"></strong><span id="summary" aria-live="polite"></span>
-        <button id="previous" type="button" title="Previous change" aria-label="Previous change">↑</button>
-        <button id="next" type="button" title="Next change" aria-label="Next change">↓</button>
-        <button id="keep" type="button" title="Keep this file's changes" aria-label="Keep this file's changes">✓</button>
-        <button id="undo" type="button" title="Undo this file's changes" aria-label="Undo this file's changes">×</button>
-        <button id="source" type="button">Text Editor</button>
-        <button id="native-diff" type="button">VS Code Diff</button>
+        <button id="previous" type="button" title="${t("review.previous")}" data-i18n-title="review.previous" data-i18n-aria="review.previous">↑</button>
+        <button id="next" type="button" title="${t("review.next")}" data-i18n-title="review.next" data-i18n-aria="review.next">↓</button>
+        <button id="keep" type="button" title="${t("review.keepFile")}" data-i18n-title="review.keepFile" data-i18n-aria="review.keepFile">✓</button>
+        <button id="undo" type="button" title="${t("review.undoFile")}" data-i18n-title="review.undoFile" data-i18n-aria="review.undoFile">×</button>
+        <button id="source" type="button" data-i18n="review.textEditor">${t("review.textEditor")}</button>
+        <button id="native-diff" type="button" data-i18n="review.diff">${t("review.diff")}</button>
       </header>
-      <div id="status" hidden><span id="notice" role="status"></span><button id="copy-draft" type="button" hidden>Copy unsynced draft</button></div>
-      <main id="editor" aria-label="Editable file with Agent changes"></main>
+      <div id="status" hidden><span id="notice" role="status"></span><button id="copy-draft" type="button" hidden data-i18n="review.copyDraft">${t("review.copyDraft")}</button></div>
+      <main id="editor" aria-label="${t("review.editor.label")}" data-i18n-aria="review.editor.label"></main>
       </body></html>`;
   }
 
@@ -201,12 +207,12 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
     } else if (message.type === "edit" && typeof message.request === "number") {
       await this.apply(session, message, message.request);
     } else if (message.type === "save") {
-      if (document.isClosed) throw new Error("The document was closed before it could be saved.");
+      if (document.isClosed) throw new Error(t("review.error.closed"));
       if (session.busy || message.version !== document.version) {
-        throw new Error("The document changed before it could be saved. Press Save again.");
+        throw new Error(t("review.error.changedBeforeSave"));
       }
       if (document.isDirty && !await vscode.workspace.save(uri) && document.isDirty) {
-        throw new Error(`VS Code could not save ${basename(uri.path)}. Your edits are still in the editor.`);
+        throw new Error(t("review.error.saveFailed", { name: basename(uri.path) }));
       }
       this.post(session, { type: "notice", text: "" });
     } else if (message.type === "review" && typeof message.revision === "number" && typeof message.undo === "boolean") {
@@ -222,9 +228,9 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
     session.busy = true;
     try {
       if (!vscode.workspace.isTrusted || !vscode.workspace.getWorkspaceFolder(uri) || document.isClosed
-        || vscode.workspace.fs.isWritableFileSystem(uri.scheme) === false) throw new Error("This file is not editable in the review.");
-      if (message.version !== document.version) throw new Error("The file changed before the edit could be applied.");
-      if (!Array.isArray(message.changes) || !message.changes.length) throw new Error("Invalid editor changes.");
+        || vscode.workspace.fs.isWritableFileSystem(uri.scheme) === false) throw new Error(t("review.error.notEditable"));
+      if (message.version !== document.version) throw new Error(t("review.error.changedBeforeEdit"));
+      if (!Array.isArray(message.changes) || !message.changes.length) throw new Error(t("review.error.invalidChanges"));
       const edit = new vscode.WorkspaceEdit();
       const newline = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
       let end: vscode.Position | undefined;
@@ -232,13 +238,13 @@ export class ReviewEditor implements vscode.CustomTextEditorProvider, vscode.Dis
         const { from, to, text } = asObject(value);
         const start = position(document, from);
         const nextEnd = position(document, to);
-        if (typeof text !== "string" || nextEnd.isBefore(start) || end?.isAfter(start)) throw new Error("Invalid editor changes.");
+        if (typeof text !== "string" || nextEnd.isBefore(start) || end?.isAfter(start)) throw new Error(t("review.error.invalidChanges"));
         edit.replace(uri, new vscode.Range(start, nextEnd), text.replace(/\r\n?|\n/g, newline));
         end = nextEnd;
       }
-      if (!await vscode.workspace.applyEdit(edit)) throw new Error("VS Code rejected the edit.");
+      if (!await vscode.workspace.applyEdit(edit)) throw new Error(t("review.error.rejected"));
     } catch (error) {
-      failure = error instanceof Error ? error.message : "VS Code could not apply the edit.";
+      failure = error instanceof Error ? error.message : t("review.error.applyFailed");
     } finally {
       session.busy = false;
       const state = this.state(session);

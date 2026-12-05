@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import * as vscode from "vscode";
 import { inFolder } from "./agent/tools";
+import { t } from "./i18n";
 import { reviewDiff } from "./review-diff";
 import { ReviewEditor } from "./review-editor";
 import { createdFile, originalText, recordChanges, resolveChanges, textChanges, type PendingChange, type ReviewState } from "./review-state";
@@ -75,10 +76,10 @@ export class ChangeReview implements vscode.Disposable {
       }
     }, (uri, revision, undo, index) => {
       const entry = this.entry(uri);
-      if (!entry || entry.revision !== revision) throw new Error("This change moved. Use the refreshed review actions.");
+      if (!entry || entry.revision !== revision) throw new Error(t("review.error.moved"));
       if (index === undefined) return this.reviewRevision(uri, revision, undo);
       const block = this.diff(entry.state).blocks[index];
-      if (!block) throw new Error("This change is no longer available.");
+      if (!block) throw new Error(t("review.error.unavailable"));
       return this.reviewRevision(uri, revision, undo, block.indices);
     }, uri => this.openDiff(uri));
     for (const { uri, state } of storage.get<{ uri: string; state: ReviewState }[]>(storageKey, [])) {
@@ -150,7 +151,8 @@ export class ChangeReview implements vscode.Disposable {
       try {
         await run(...args);
       } catch (error) {
-        void vscode.window.showWarningMessage(`Prophet Review: ${error instanceof Error ? error.message : "The action failed."}`);
+        void vscode.window.showWarningMessage(t("review.error.prefix",
+          { message: error instanceof Error ? error.message : t("review.error.failed") }));
       }
     });
   }
@@ -165,6 +167,10 @@ export class ChangeReview implements vscode.Disposable {
     const diff = reviewDiff(state);
     this.diffs.set(state, diff);
     return diff;
+  }
+
+  setLanguage() {
+    this.editor.reload();
   }
 
   pendingFiles() {
@@ -187,7 +193,7 @@ export class ChangeReview implements vscode.Disposable {
     const entries = targets.map(({ id, revision }) => {
       const entry = this.entries.get(id);
       if (!entry || this.entry(entry.uri) !== entry || entry.revision !== revision || this.mutations.has(id)) {
-        throw new Error("The pending files changed. Use the refreshed review list.");
+        throw new Error(t("review.error.pendingChanged"));
       }
       return entry;
     });
@@ -202,10 +208,10 @@ export class ChangeReview implements vscode.Disposable {
       try {
         await this.reviewRevision(uri, revision, true);
       } catch (error) {
-        failures.push(`${vscode.workspace.asRelativePath(uri)} (${error instanceof Error ? error.message : "Undo failed."})`);
+        failures.push(`${vscode.workspace.asRelativePath(uri)} (${error instanceof Error ? error.message : t("review.error.undoFailed")})`);
       }
     }
-    if (failures.length) throw new Error(`Still pending: ${failures.join(", ")}`);
+    if (failures.length) throw new Error(t("review.error.stillPending", { failures: failures.join(", ") }));
   }
 
   async openPending(id: string | vscode.Uri) {
@@ -219,13 +225,13 @@ export class ChangeReview implements vscode.Disposable {
   reveal(document: vscode.TextDocument, line: number) {
     // A review tab is optional once the edit has succeeded. Keep the tool result independent of the editor UI.
     void this.editor.show(document, true, line).catch(() => {
-      void vscode.window.showWarningMessage("Prophet could not open the inline review. Open it from Pending Changes.");
+      void vscode.window.showWarningMessage(t("review.warn.openFailed"));
     });
   }
 
   private async reviewRevision(uri: vscode.Uri, revision: number | undefined, undo: boolean, indices?: readonly number[]) {
     await this.review(uri, undo, (_document, entry) => {
-      if (entry.revision !== revision) throw new Error("This change moved. Use the refreshed review actions.");
+      if (entry.revision !== revision) throw new Error(t("review.error.moved"));
       return new Set(indices ? indices.map(index => entry.state.changes[index]) : entry.state.changes);
     });
   }
@@ -233,8 +239,8 @@ export class ChangeReview implements vscode.Disposable {
   private publish() {
     this.pending.resourceStates = [...this.entries.values()].filter(({ uri }) => this.entry(uri)).map(({ uri, state }) => ({
       resourceUri: uri,
-      decorations: { tooltip: conflicted(state) ? "Review conflict: this file was also edited outside Prophet." : undefined },
-      command: { command: "prophet.review.open", title: "Review Prophet Changes", arguments: [uri] },
+      decorations: { tooltip: conflicted(state) ? t("review.conflict.tooltip") : undefined },
+      command: { command: "prophet.review.open", title: t("review.lens.open"), arguments: [uri] },
     }));
     this.source.count = this.pending.resourceStates.length;
     this.lensesChanged.fire();
@@ -257,7 +263,7 @@ export class ChangeReview implements vscode.Disposable {
     this.publish();
     const stored = [...this.entries.values()].map(entry => ({ uri: entry.uri.toString(), state: entry.state }));
     void this.storage.update(storageKey, stored).then(undefined, () => {
-      void vscode.window.showWarningMessage("Prophet could not save the pending review state for the next window reload.");
+      void vscode.window.showWarningMessage(t("review.warn.saveState"));
     });
   }
 
@@ -287,7 +293,7 @@ export class ChangeReview implements vscode.Disposable {
   private async applyText(document: vscode.TextDocument, before: ReviewState, after: ReviewState, apply: () => Thenable<boolean>) {
     const { uri, version } = document;
     const id = key(uri);
-    if (this.mutations.has(id)) throw new Error("A Prophet edit for this file is still running. Try again after it finishes.");
+    if (this.mutations.has(id)) throw new Error(t("review.error.waitEdit"));
     const events: ObservedChange[] = [];
     this.mutations.set(id, events);
     let applied = false;
@@ -313,7 +319,7 @@ export class ChangeReview implements vscode.Disposable {
       state = reconcile(state, document.getText());
       if (state !== before) this.update(uri, state);
       if (applied && !matched) {
-        void vscode.window.showWarningMessage("Prophet could not identify the applied edit in the current document. Review the file before continuing.");
+        void vscode.window.showWarningMessage(t("review.warn.identify"));
       }
     }
   }
@@ -332,13 +338,13 @@ export class ChangeReview implements vscode.Disposable {
   private async pickFile() {
     const files = [...this.entries.values()].filter(({ uri }) => this.entry(uri)).map(({ uri, state }) => ({
       label: basename(uri.path), description: vscode.workspace.asRelativePath(uri),
-      detail: conflicted(state) ? "Review conflict" : undefined, uri,
+      detail: conflicted(state) ? t("review.pick.conflict") : undefined, uri,
     }));
     if (!files.length) {
-      void vscode.window.showInformationMessage("Prophet has no pending changes to review.");
+      void vscode.window.showInformationMessage(t("review.pick.none"));
       return;
     }
-    const selected = await vscode.window.showQuickPick(files, { placeHolder: "Select a file to review Prophet changes" });
+    const selected = await vscode.window.showQuickPick(files, { placeHolder: t("review.pick.placeholder") });
     if (selected) await this.openPending(selected.uri);
   }
 
@@ -365,9 +371,9 @@ export class ChangeReview implements vscode.Disposable {
       const action = (title: string, undo: boolean) => new vscode.CodeLens(range, {
         title, command: "prophet.review.lens", arguments: [uri, revision, indices, undo],
       });
-      const lenses = [action(conflict ? "Prophet conflict: Keep" : "Prophet: Keep", false)];
-      if (!conflict) lenses.push(action(state.created ? "Undo New File" : "Undo", true));
-      if (index === 0) lenses.push(new vscode.CodeLens(range, { title: "Open Inline Review", command: "prophet.review.open", arguments: [uri] }));
+      const lenses = [action(conflict ? t("review.lens.conflictKeep") : t("review.lens.keep"), false)];
+      if (!conflict) lenses.push(action(state.created ? t("review.lens.undoNew") : t("review.lens.undo"), true));
+      if (index === 0) lenses.push(new vscode.CodeLens(range, { title: t("review.lens.open"), command: "prophet.review.open", arguments: [uri] }));
       return lenses;
     });
   }
@@ -397,7 +403,7 @@ export class ChangeReview implements vscode.Disposable {
           selected.add(change);
         }
       }
-      if (!selected.size) throw new Error("This preview is out of date. Open the current Prophet diff and try again.");
+      if (!selected.size) throw new Error(t("review.error.previewStale"));
       return selected;
     });
   }
@@ -409,7 +415,7 @@ export class ChangeReview implements vscode.Disposable {
   private async review(uri: vscode.Uri, undo: boolean, select?: (document: vscode.TextDocument, entry: Entry) => Set<PendingChange>) {
     if (!(uri instanceof vscode.Uri) || !this.entry(uri)) return;
     if (!undo && !select) {
-      if (this.mutations.has(key(uri))) throw new Error("Wait for the current Prophet edit to finish.");
+      if (this.mutations.has(key(uri))) throw new Error(t("review.error.waitEdit"));
       this.update(uri);
       return;
     }
@@ -426,7 +432,7 @@ export class ChangeReview implements vscode.Disposable {
       return;
     }
     if (undo && [...selected].some(change => change.conflict)) {
-      throw new Error("This block contains edits made outside Prophet. Keep it or resolve it manually.");
+      throw new Error(t("review.error.outsideProphet"));
     }
     const next = resolveChanges(state, selected, undo);
     if (!undo) {
@@ -440,28 +446,28 @@ export class ChangeReview implements vscode.Disposable {
     }
     const wasDirty = document.isDirty;
     if (!await this.applyText(document, state, next, () => vscode.workspace.applyEdit(edit))) {
-      throw new Error("The editor rejected the undo. Review the current text and try again.");
+      throw new Error(t("review.error.undoRejected"));
     }
     if (!wasDirty && document.isDirty && !await document.save()) {
-      void vscode.window.showWarningMessage("Prophet undid the change in the editor. The file is still unsaved.");
+      void vscode.window.showWarningMessage(t("review.warn.unsavedUndo"));
     }
   }
 
   private async undoCreation(document: vscode.TextDocument, entry: Entry) {
     const { uri, version, encoding } = document;
-    if (entry.state.creationConflict) throw new Error("This new file was also edited outside Prophet. Keep it or resolve it manually.");
-    if (document.isDirty) throw new Error("Save the new file before undoing its creation.");
+    if (entry.state.creationConflict) throw new Error(t("review.error.creationConflict"));
+    if (document.isDirty) throw new Error(t("review.error.saveBeforeUndo"));
     const stat = await vscode.workspace.fs.stat(uri);
-    if (stat.type !== vscode.FileType.File) throw new Error("This path is no longer an ordinary file.");
+    if (stat.type !== vscode.FileType.File) throw new Error(t("review.error.notOrdinary"));
     const expected = await vscode.workspace.encode(entry.state.text, { encoding });
     const disk = await vscode.workspace.fs.readFile(uri);
     if (!Buffer.from(disk).equals(expected) || this.entry(uri) !== entry || document.isDirty
       || document.version !== version || document.encoding !== encoding || this.mutations.has(key(uri))) {
-      throw new Error("The new file changed. Open the current diff before undoing it.");
+      throw new Error(t("review.error.newFileChanged"));
     }
     const edit = new vscode.WorkspaceEdit();
     edit.deleteFile(uri);
-    if (!await vscode.workspace.applyEdit(edit)) throw new Error("The editor could not undo creation of this file.");
+    if (!await vscode.workspace.applyEdit(edit)) throw new Error(t("review.error.undoCreationFailed"));
     if (this.entry(uri) === entry) {
       this.update(uri);
       this.editor.close(uri);

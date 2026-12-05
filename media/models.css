@@ -41,14 +41,80 @@ p { color: var(--muted); }
 }
 .page-header h1 { font-size: clamp(23px, 3.5vw, 32px); line-height: 1.15; font-weight: 650; }
 .page-header p { margin-top: 6px; }
-.layout { display: grid; grid-template-columns: minmax(190px, 240px) minmax(0, 1fr); align-items: start; gap: 20px; }
-.profiles, .editor { border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
-.profiles { background: var(--vscode-sideBar-background, var(--surface)); }
-.profiles-header { display: grid; gap: 12px; padding: 16px 14px 8px; }
-.profiles-header h2 { font-size: 14px; }
-#profiles { list-style: none; margin: 0; padding: 0 6px; max-height: min(48vh, 460px); overflow: auto; }
-#profiles li { margin: 4px 0; }
-.list-message { padding: 4px 14px 14px; }
+.page-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.list-message { padding: 0 0 14px; }
+.model-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+.model-group { border: 1px solid var(--border); border-radius: 10px; }
+.model-group + .model-group { margin-top: 10px; }
+.model-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 9px;
+}
+.model-group > summary::-webkit-details-marker { display: none; }
+.model-group > summary:hover { background: var(--vscode-list-hoverBackground, var(--surface)); }
+.model-group > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.model-group > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 0 1px 1px 0;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.model-group[open] > summary::before { transform: translateY(2px) rotate(45deg); }
+.model-group > summary strong { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.model-group > summary span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.model-group > .model-grid { padding: 0 12px 12px; }
+button.model-card {
+  display: grid;
+  justify-items: start;
+  gap: 3px;
+  padding: 10px 12px;
+  text-align: left;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+button.model-card:not(:disabled):hover { background: var(--vscode-list-hoverBackground, var(--surface)); }
+.model-card strong, .model-card .model-id { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-card strong { font-weight: 600; }
+.model-card .model-id { color: var(--muted); font-size: 0.88em; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.badges span {
+  background: var(--vscode-badge-background, #404557);
+  color: var(--vscode-badge-foreground, #fff);
+  border-radius: 4px;
+  padding: 0 5px;
+  font-size: 0.82em;
+}
+.editor { border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
+.model-dialog {
+  width: min(720px, calc(100vw - 32px));
+  height: min(680px, calc(100vh - 48px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  color: var(--vscode-foreground, #e3e5eb);
+  /* An opaque base under the theme colour keeps the page from showing through the dialog. */
+  background-color: #25262e;
+  background-image: linear-gradient(var(--vscode-editorWidget-background, transparent), var(--vscode-editorWidget-background, transparent));
+  box-shadow: 0 8px 28px var(--vscode-widget-shadow, rgb(0 0 0 / 45%));
+}
+.model-dialog[open] { display: flex; flex-direction: column; }
+.model-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.editor-header h2 { flex: 1 1 auto; min-width: 0; }
+#editor-close { flex: none; padding: 2px 9px; }
+#model-form { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+#form-fields { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+html.modal-open, html.modal-open body { overflow: hidden; }
 
 button {
   padding: 6px 11px;
@@ -63,44 +129,24 @@ button.primary:not(:disabled):hover { background: var(--vscode-button-hoverBackg
 button.danger { color: var(--vscode-errorForeground, #ff9292); background: transparent; }
 button.danger:not(:disabled):hover { background: var(--vscode-toolbar-hoverBackground, var(--surface)); }
 
-button.profile {
-  display: grid;
-  justify-items: start;
-  row-gap: 3px;
-  width: 100%;
-  padding: 7px;
-  text-align: left;
-  color: inherit;
-  background: transparent;
-  border: 1px solid transparent;
+.profile-tools {
+  margin-top: 16px;
+  padding: 10px 14px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
 }
-button.profile:not(:disabled):hover { background: var(--vscode-list-hoverBackground, var(--surface)); }
-button.profile[aria-current="true"], button.profile[aria-current="true"]:hover {
-  background: var(--vscode-list-inactiveSelectionBackground, #373d50);
-  color: var(--vscode-list-inactiveSelectionForeground, inherit);
-  border-color: var(--focus);
-}
-.profile strong, .profile-model { max-width: 100%; overflow-wrap: anywhere; }
-.profile-model { color: var(--muted); font-size: 0.92em; }
-.badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
-.badges span {
-  background: var(--vscode-badge-background, #404557);
-  color: var(--vscode-badge-foreground, #fff);
-  border-radius: 4px;
-  padding: 0 5px;
-  font-size: 0.88em;
-}
-.profile-tools { border-top: 1px solid var(--border); padding: 10px 14px 12px; }
 .profile-tools summary { color: var(--muted); }
 .profile-tools button { display: block; width: 100%; margin-top: 6px; text-align: left; }
 
-.editor { --editor-padding: clamp(14px, 3vw, 24px); }
+.editor { --editor-padding: clamp(14px, 3vw, 24px); container-type: inline-size; container-name: editor; }
 .editor-header { justify-content: space-between; align-items: flex-start; padding: var(--editor-padding); gap: 12px; }
-#inline-note { margin-top: 5px; font-size: 0.92em; }
 fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
 .form-section { border-top: 1px solid var(--border); padding: 15px var(--editor-padding) 18px; }
 .form-section h3, .advanced[open] summary { margin-bottom: 11px; }
-.field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; }
+.field-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px 14px; }
+@container editor (min-width: 560px) {
+  .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .full-width { grid-column: 1 / -1; }
 label { display: block; min-width: 0; font-weight: 500; }
 input, select, textarea {
@@ -128,7 +174,8 @@ input:not([type="checkbox"]), select { min-height: 34px; }
   color: var(--vscode-descriptionForeground);
 }
 .secret-field button:hover { color: var(--vscode-foreground); }
-.model-picker { display: flex; gap: 6px; }
+.model-picker { display: flex; flex-wrap: wrap; gap: 6px; }
+.model-picker input { flex: 1 1 180px; min-width: 0; }
 .model-picker button { flex: 0 0 auto; }
 .json-option { display: flex; flex-direction: column; gap: 8px; }
 .json-option label { display: flex; justify-content: space-between; align-items: center; }
@@ -140,15 +187,33 @@ select {
 }
 input::placeholder, textarea::placeholder { color: var(--vscode-input-placeholderForeground, var(--muted)); }
 textarea { resize: vertical; overflow-wrap: anywhere; font-family: var(--vscode-editor-font-family, monospace); }
-.hint, .optional { color: var(--muted); font-weight: 400; font-size: 0.92em; }
-.hint { display: block; margin-top: 4px; }
-.hint:empty { display: none; }
-.optional { margin-left: 4px; }
+.optional { margin-left: 4px; color: var(--muted); font-weight: 400; font-size: 0.92em; }
 .advanced summary { font-weight: 600; }
+.advanced > summary, .profile-tools > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 0;
+  list-style: none;
+  color: inherit;
+}
+.advanced > summary::-webkit-details-marker, .profile-tools > summary::-webkit-details-marker { display: none; }
+.advanced > summary::before, .profile-tools > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 0 1px 1px 0;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.advanced[open] > summary::before, .profile-tools[open] > summary::before { transform: translateY(2px) rotate(45deg); }
+.advanced > summary:hover, .profile-tools > summary:hover { color: var(--vscode-foreground); }
+.advanced > summary:focus-visible, .profile-tools > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 3px; }
+.advanced[open] > .field-grid { margin-top: 12px; }
 
 .editor-footer {
-  position: sticky;
-  bottom: 0;
+  flex: 0 0 auto;
   padding: 12px var(--editor-padding);
   background: var(--surface);
   border-top: 1px solid var(--border);
@@ -198,12 +263,43 @@ dialog::backdrop { background: rgb(0 0 0 / 50%); }
 dialog p { margin: 6px 0 14px; }
 dialog .actions { justify-content: flex-end; }
 
+/* Prophet-owned checkboxes and number fields: no browser-drawn boxes or spinners. */
+.model-dialog input[type="checkbox"] {
+  appearance: none;
+  display: inline-block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0 6px 0 0;
+  padding: 0;
+  vertical-align: -3px;
+  border: 1px solid var(--vscode-checkbox-border, var(--border));
+  border-radius: 3px;
+  background: var(--vscode-checkbox-background, var(--vscode-input-background, var(--surface)));
+  cursor: pointer;
+}
+.model-dialog input[type="checkbox"]:checked {
+  border-color: var(--vscode-button-background, #245fae);
+  background: var(--vscode-button-background, #245fae);
+}
+.model-dialog input[type="checkbox"]::after {
+  content: "";
+  display: block;
+  width: 4px;
+  height: 8px;
+  margin: 1px auto 0;
+  border: solid var(--vscode-button-foreground, #fff);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) scale(0);
+}
+.model-dialog input[type="checkbox"]:checked::after { transform: rotate(45deg) scale(1); }
+.model-dialog input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.model-dialog input[type="checkbox"]:disabled { opacity: 0.55; cursor: default; }
+input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+
 @media (max-width: 690px) {
   .workspace { padding: 18px; }
-  .layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  #profiles { max-height: 175px; }
   .page-header { margin-bottom: 16px; }
-}
-@media (max-width: 420px) {
-  .field-grid { grid-template-columns: minmax(0, 1fr); }
 }

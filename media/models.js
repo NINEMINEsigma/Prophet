@@ -1,8 +1,11 @@
 (() => {
   "use strict";
+  const prophetI18n = window.ProphetI18n ?? { language: "zh", setLanguage: () => "zh", apply() {}, t: key => key };
+  const t = (key, params) => prophetI18n.t(key, params);
   const get = id => document.getElementById(id);
   const form = get("model-form");
-  const dialog = get("discard-dialog");
+  const editor = get("model-dialog");
+  const discard = get("discard-dialog");
   const status = get("status");
   const testDetails = get("test-details");
   const provider = get("provider");
@@ -16,6 +19,8 @@
     "reasoningEffort", "thinkingBudget", "includeUsage", "parameters"];
   const tools = ["import", "importCursor", "export"];
   const send = postProphetMessage;
+  const dropdown = window.ProphetDropdown ?? { combobox: () => ({ set() {}, clear() {} }), close: () => false };
+  const suggestions = dropdown.combobox(get("model"));
   const readForm = () => ({
     ...Object.fromEntries(formFields.map(id => [id, get(id).value])),
     protocol: provider.value === "anthropic" ? "anthropic" : protocol.value,
@@ -31,6 +36,9 @@
   let pending;
   let requestId = 0;
   let addRequested = false;
+  let testResult;
+  let grouping = "flat";
+  const collapsed = new Set();
 
   function dirty() {
     return initial !== JSON.stringify(readForm());
@@ -41,13 +49,26 @@
     status.dataset.tone = tone;
   }
 
+  function setPageNotice(text = "", error = false) {
+    const output = get("models-notice");
+    output.hidden = !text;
+    output.textContent = text;
+    output.classList.toggle("settings-error", error);
+  }
+
   function showTestResult(result) {
+    testResult = result;
     testDetails.hidden = !result;
     testDetails.open = false;
-    get("test-detail-label").textContent = "查看详情";
-    get("test-speed").textContent = result ? `速度：${result.tokensPerSecond.toFixed(1)} tokens/s` : "";
+    get("test-detail-label").textContent = t("models.test.details");
+    get("test-speed").textContent = result ? t("models.test.speed", { rate: result.tokensPerSecond.toFixed(1) }) : "";
     get("test-metrics").textContent = result
-      ? `首字 ${result.firstTextMs === undefined ? "—" : `${result.firstTextMs} ms`} · 总耗时 ${result.durationMs} ms · 输出 ${result.outputTokens} tokens${result.tokensEstimated ? "（估算）" : ""}`
+      ? t("models.test.metrics", {
+        first: result.firstTextMs === undefined ? "—" : `${result.firstTextMs} ms`,
+        duration: result.durationMs,
+        tokens: result.outputTokens,
+        estimated: result.tokensEstimated ? t("models.test.estimated") : "",
+      })
       : "";
     get("test-output").textContent = result?.output ?? "";
   }
@@ -55,8 +76,8 @@
   function showKey(visible) {
     apiKey.type = visible ? "text" : "password";
     const button = get("showApiKey");
-    button.textContent = visible ? "隐藏" : "显示";
-    button.setAttribute("aria-label", visible ? "隐藏 API Key" : "显示 API Key");
+    button.textContent = visible ? t("models.hideKey") : t("models.showKey");
+    button.setAttribute("aria-label", visible ? t("models.hideKey.aria") : t("models.showKey.aria"));
     button.setAttribute("aria-pressed", String(visible));
   }
 
@@ -64,76 +85,130 @@
     const anthropic = provider.value === "anthropic";
     get("protocol-field").hidden = anthropic;
     get("thinking-budget-field").hidden = !anthropic;
-    get("effort-label").textContent = anthropic ? "思考强度" : "推理强度";
-    get("parameters-label").textContent = anthropic ? "Anthropic 额外参数" : "OpenAI 额外参数";
+    get("effort-label").textContent = anthropic ? t("models.effort.anthropic") : t("models.effort");
+    get("parameters-label").textContent = anthropic ? t("models.parameters.anthropic") : t("models.parameters");
     get("headers").hidden = !headersEnabled.checked;
     get("parameters").hidden = !parametersEnabled.checked;
-    get("endpoint-label").textContent = useFullUrl.checked ? "完整请求 URL" : "服务器地址";
-    get("endpoint-hint").textContent = useFullUrl.checked
-      ? "请求时原样使用此地址。"
-      : "保留服务器地址，发送时按协议追加请求路径。";
+    get("endpoint-label").textContent = useFullUrl.checked ? t("models.endpoint.full") : t("models.endpoint");
+    get("endpoint-hint").textContent = useFullUrl.checked ? t("models.endpoint.hint.full") : t("models.endpoint.hint.base");
     const editing = dirty();
     const busy = Boolean(pending);
     const requesting = pending === "test" || pending === "discover";
     const isChat = current && state.chat === current.id;
     const isInline = current && state.inline === current.id;
     get("use").hidden = !current;
-    get("chat").textContent = isChat ? "当前聊天模型" : "用于聊天";
-    get("inline").textContent = isInline && state.inlineEnabled ? "当前 TAB 补全模型" : isInline ? "启用 TAB 补全" : "用于 TAB 补全";
-    get("inline-note").hidden = !isInline || state.inlineEnabled;
+    get("chat").textContent = isChat ? t("models.useChat.current") : t("models.useChat");
+    const inline = get("inline");
+    inline.textContent = isInline && state.inlineEnabled ? t("models.useInline.current")
+      : isInline ? t("models.useInline.enable") : t("models.useInline");
+    if (isInline && !state.inlineEnabled) inline.setAttribute("aria-describedby", "inline-note");
+    else inline.removeAttribute("aria-describedby");
     get("chat").disabled = busy || editing || Boolean(isChat);
-    get("inline").disabled = busy || editing || Boolean(isInline && state.inlineEnabled);
-    get("reset").hidden = !editing && Boolean(current || !state.profiles.length);
+    inline.disabled = busy || editing || Boolean(isInline && state.inlineEnabled);
     get("remove").hidden = !current;
     get("form-fields").disabled = busy || credentialsLoading;
     get("test").hidden = requesting;
     get("cancelTest").hidden = !requesting;
     if (!requesting) get("cancelTest").disabled = false;
-    for (const id of ["remove", "reset", "add", "search", ...tools]) get(id).disabled = busy;
+    for (const id of ["remove", "reset", "add", "editor-close", ...tools]) get(id).disabled = busy;
     for (const id of ["test", "save", "discover"]) get(id).disabled = busy || credentialsLoading;
     get("export").disabled ||= !state.profiles.length;
     get("save").disabled ||= Boolean(current && !editing);
-    for (const button of get("profiles").querySelectorAll("button")) button.disabled = busy;
+    for (const card of get("profiles").querySelectorAll("button")) card.disabled = busy;
+  }
+
+  function providerKey(profile) {
+    const value = (profile.endpoint ?? "").trim();
+    for (const candidate of [value, `https://${value}`]) {
+      try {
+        const host = new URL(candidate).hostname.toLowerCase();
+        if (host) return host;
+      } catch {
+        // Fall through to the raw value.
+      }
+    }
+    return value || t("models.group.ungrouped");
+  }
+
+  function modelCard(profile) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "model-card";
+    card.dataset.id = profile.id;
+    const name = document.createElement("strong");
+    name.textContent = profile.label;
+    const id = document.createElement("span");
+    id.className = "model-id";
+    id.textContent = profile.model;
+    card.append(name, id);
+    const badges = document.createElement("span");
+    badges.className = "badges";
+    const uses = [state.chat === profile.id && t("models.badge.chat"), state.inline === profile.id && t("models.badge.inline")]
+      .filter(Boolean);
+    for (const text of [state.protocols[profile.protocol]?.label, ...uses]) {
+      if (!text) continue;
+      const badge = document.createElement("span");
+      badge.textContent = text;
+      badges.append(badge);
+    }
+    if (badges.childElementCount) card.append(badges);
+    card.addEventListener("click", () => openEditor(() => state.profiles.find(candidate => candidate.id === profile.id)));
+    return card;
   }
 
   function renderList() {
-    const query = get("search").value.trim().toLowerCase();
-    const profiles = state.profiles.filter(profile => [profile.label, profile.model, state.protocols[profile.protocol].label]
-      .some(value => value.toLowerCase().includes(query)));
-    get("search").hidden = !state.profiles.length;
-    get("list-message").textContent = !state.profiles.length ? "还没有保存的模型。" : !profiles.length ? "没有匹配的模型。" : "";
-    get("list-message").hidden = profiles.length > 0;
-    get("profiles").replaceChildren(...profiles.map(profile => {
-      const item = document.createElement("li");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "profile";
-      button.setAttribute("aria-current", String(profile.id === current?.id));
-      button.disabled = Boolean(pending);
-
-      const name = document.createElement("strong");
-      name.textContent = profile.label;
-      const model = document.createElement("span");
-      model.className = "profile-model";
-      model.textContent = profile.model;
-      const uses = [state.chat === profile.id && "聊天", state.inline === profile.id && "补全"].filter(Boolean);
-      button.append(name, model);
-      if (uses.length) {
-        const badges = document.createElement("span");
-        badges.className = "badges";
-        for (const use of uses) {
-          const badge = document.createElement("span");
-          badge.textContent = use;
-          badges.append(badge);
-        }
-        button.append(badges);
-      }
-      button.addEventListener("click", () => {
-        if (current?.id !== profile.id) switchForm(() => state.profiles.find(candidate => candidate.id === profile.id));
+    const list = get("profiles");
+    const groups = new Map();
+    for (const profile of state.profiles) {
+      const key = grouping === "provider" ? providerKey(profile) : "";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(profile);
+    }
+    list.replaceChildren(...[...groups].map(([key, profiles]) => {
+      const grid = document.createElement("div");
+      grid.className = "model-grid";
+      grid.append(...profiles.map(modelCard));
+      if (!key) return grid;
+      const group = document.createElement("details");
+      group.className = "model-group";
+      const summary = document.createElement("summary");
+      const title = document.createElement("strong");
+      title.textContent = key;
+      const count = document.createElement("span");
+      count.textContent = String(profiles.length);
+      summary.append(title, count);
+      group.open = !collapsed.has(key);
+      group.addEventListener("toggle", () => {
+        if (group.open) collapsed.delete(key);
+        else collapsed.add(key);
       });
-      item.append(button);
-      return item;
+      group.append(summary, grid);
+      return group;
     }));
+    get("list-message").textContent = state.profiles.length ? "" : t("models.none");
+    get("list-message").hidden = Boolean(state.profiles.length);
+    const providers = new Set(state.profiles.map(providerKey));
+    get("grouping").hidden = providers.size < 2;
+    get("group-flat").setAttribute("aria-pressed", String(grouping === "flat"));
+    get("group-provider").setAttribute("aria-pressed", String(grouping === "provider"));
+  }
+
+  function labelEditor() {
+    get("editor-title").textContent = current?.label ?? t("models.editor.add");
+    get("save").textContent = current ? t("models.saveEdit") : t("models.save");
+  }
+
+  function relabel() {
+    prophetI18n.apply(document);
+    if (!state) return;
+    const open = testDetails.open;
+    labelEditor();
+    showKey(apiKey.type === "text");
+    showTestResult(testResult);
+    if (testResult) testDetails.open = open;
+    get("test-detail-label").textContent = testDetails.open ? t("models.test.hideDetails") : t("models.test.details");
+    updateControls();
+    renderList();
   }
 
   function showForm(profile) {
@@ -155,9 +230,8 @@
     parametersEnabled.checked = profile?.parametersEnabled ?? Boolean(Object.keys(profile?.parameters ?? {}).length);
     showKey(false);
     credentialsLoading = Boolean(profile?.hasCredentials);
-    get("discover-results").replaceChildren();
-    get("editor-title").textContent = profile?.label ?? "添加模型";
-    get("save").textContent = profile ? "保存修改" : "保存模型";
+    suggestions.clear();
+    labelEditor();
     initial = JSON.stringify(readForm());
     renderList();
     updateControls();
@@ -168,34 +242,37 @@
     return state.profiles.find(profile => profile.id === state.chat) ?? state.profiles[0];
   }
 
-  function switchForm(findProfile) {
-    if (pending || dialog.open) return;
-    const next = () => {
-      setStatus();
-      showForm(findProfile());
-      get("label").focus();
-    };
+  function openEditor(findProfile) {
+    if (pending || editor.open) return;
+    setStatus();
+    showForm(findProfile());
+    editor.showModal();
+    document.documentElement.classList.add("modal-open");
+    get("label").focus();
+  }
+
+  function requestClose() {
     if (!dirty()) {
-      next();
+      editor.close();
       return;
     }
-    dialog.returnValue = "keep";
-    dialog.addEventListener("close", () => { if (dialog.returnValue === "discard") next(); }, { once: true });
-    dialog.showModal();
+    discard.returnValue = "keep";
+    discard.addEventListener("close", () => { if (discard.returnValue === "discard") editor.close(); }, { once: true });
+    discard.showModal();
   }
 
   function openAdd() {
-    if (!addRequested || pending) return;
+    if (!addRequested || pending || editor.open) return;
     addRequested = false;
-    if (current) switchForm(() => undefined);
-    else get("label").focus();
+    openEditor(() => undefined);
   }
 
   function run(action, formData) {
     if (pending) return;
     if (action === "test") showTestResult();
     pending = action;
-    setStatus(action === "test" ? "正在测试连接…" : action === "discover" ? "正在获取模型…" : action === "save" ? "正在保存…" : "");
+    setStatus(action === "test" ? t("models.status.testing") : action === "discover" ? t("models.status.discovering")
+      : action === "save" ? t("models.status.saving") : "");
     updateControls();
     if (action === "test" || action === "discover") get("cancelTest").focus();
     const profile = current ? { id: current.id, revision: current.revision } : {};
@@ -238,22 +315,28 @@
       if (data.error) setStatus(data.error, "error");
     } else if (data.type === "result" && data.action === pending && data.requestId === requestId) {
       pending = undefined;
+      const closed = Boolean(data.id || data.removed);
       if (data.id) showForm(state.profiles.find(profile => profile.id === data.id));
-      else if (data.removed || (["import", "importCursor"].includes(data.action) && data.text && !current && !dirty())) {
-        showForm(defaultProfile());
-      } else {
+      else if (data.removed) showForm(defaultProfile());
+      else if (["import", "importCursor"].includes(data.action) && data.text && !current && !dirty()) showForm(defaultProfile());
+      else {
         const updated = state.profiles.find(profile => profile.id === current?.id);
         if (current && !dirty() && updated?.revision !== current.revision) showForm(updated ?? defaultProfile());
         else updateControls();
       }
-      if (data.models) get("discover-results").replaceChildren(...data.models.map(model => new Option(model, model)));
+      if (data.models) suggestions.set(data.models);
       if (data.testResult) showTestResult(data.testResult);
       setStatus(data.error ?? data.text, data.error ? "error" : data.warning ? "warning" : "success");
-      if (data.error || data.text) status.focus();
+      if (closed) {
+        editor.close();
+        setPageNotice(data.error ?? data.text, Boolean(data.error));
+      } else if (data.error || data.text) status.focus();
       else get(data.action)?.focus();
       openAdd();
     }
   });
+
+  window.addEventListener("prophet:language", relabel);
 
   form.addEventListener("submit", event => { event.preventDefault(); submit("save"); });
   form.addEventListener("invalid", event => {
@@ -265,7 +348,7 @@
     if (!testDetails.hidden) showTestResult();
   });
   testDetails.addEventListener("toggle", () => {
-    get("test-detail-label").textContent = testDetails.open ? "收起详情" : "查看详情";
+    get("test-detail-label").textContent = testDetails.open ? t("models.test.hideDetails") : t("models.test.details");
   });
   get("model").addEventListener("change", () => {
     if (!get("label").value.trim()) get("label").value = get("model").value;
@@ -281,7 +364,7 @@
     if (action !== "test" && action !== "discover") return;
     pending = undefined;
     send("cancelTest", { requestId });
-    setStatus("请求已取消。");
+    setStatus(t("models.status.cancelled"));
     updateControls();
     get(action).focus();
   });
@@ -289,7 +372,21 @@
     addRequested = true;
     openAdd();
   });
-  get("reset").addEventListener("click", () => switchForm(() => state.profiles.find(profile => profile.id === current?.id) ?? defaultProfile()));
-  get("search").addEventListener("input", renderList);
+  get("reset").addEventListener("click", requestClose);
+  get("editor-close").addEventListener("click", requestClose);
+  editor.addEventListener("cancel", event => {
+    event.preventDefault();
+    if (!dropdown.close()) requestClose();
+  });
+  editor.addEventListener("close", () => {
+    dropdown.close();
+    document.documentElement.classList.remove("modal-open");
+  });
+  for (const [id, value] of [["group-flat", "flat"], ["group-provider", "provider"]]) {
+    get(id).addEventListener("click", () => {
+      grouping = value;
+      renderList();
+    });
+  }
   for (const action of ["chat", "inline", "remove", ...tools]) get(action).addEventListener("click", () => run(action));
 })();

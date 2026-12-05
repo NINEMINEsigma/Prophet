@@ -1,0 +1,96 @@
+/* Prophet-owned dropdowns and suggestion lists. Native <select> menus and
+   <datalist> popups are drawn by the browser and cannot follow VS Code themes. */
+
+.prophet-select {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--vscode-dropdown-border, var(--border));
+  border-radius: 4px;
+  color: var(--vscode-dropdown-foreground, inherit);
+  background: var(--vscode-dropdown-background, var(--surface));
+  text-align: start;
+}
+.prophet-select:not(:disabled):hover {
+  border-color: var(--vscode-focusBorder, var(--focus));
+  background: var(--vscode-dropdown-background, var(--surface));
+}
+.prophet-select:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.prophet-select:disabled { opacity: 0.55; cursor: default; }
+.prophet-select-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prophet-select::after {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.prophet-select[aria-expanded="true"]::after { transform: translateY(2px) rotate(225deg); }
+
+.prophet-select-native {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.prophet-listbox {
+  position: fixed;
+  z-index: 20;
+  padding: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--vscode-dropdown-border, var(--border));
+  border-radius: 6px;
+  color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
+  background: var(--vscode-dropdown-background, var(--vscode-editorWidget-background, var(--surface)));
+  box-shadow: 0 6px 18px var(--vscode-widget-shadow, rgb(0 0 0 / 45%));
+}
+.prophet-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  background: transparent;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.prophet-option:not(:disabled):hover,
+.prophet-option:focus-visible,
+.prophet-option.is-active { background: var(--vscode-list-hoverBackground, var(--surface)); }
+.prophet-option:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.prophet-option[aria-selected="true"] { font-weight: 650; }
+.prophet-option[aria-selected="true"]::after { content: "\2713"; flex: none; }
+.prophet-option:disabled { opacity: 0.55; cursor: default; }
+
+label .prophet-select { margin-top: 4px; }
+.setting-row > .prophet-select,
+.setting-actions > .prophet-select { width: auto; max-width: 100%; }
+.prophet-select[data-prophet-for="prompt-folder"],
+.prophet-select[data-prophet-for="skills-folder"] { max-width: min(45vw, 250px); }

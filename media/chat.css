@@ -348,7 +348,7 @@ main {
   border-radius: 7px;
   background: color-mix(in srgb, var(--accent) 4%, var(--background));
 }
-.reasoning > summary {
+:is(.reasoning, .tool-chain) > summary {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -361,7 +361,7 @@ main {
   font-weight: 550;
   cursor: pointer;
 }
-.reasoning > summary::-webkit-details-marker { display: none; }
+:is(.reasoning, .tool-chain) > summary::-webkit-details-marker { display: none; }
 .reasoning > summary::before {
   content: "";
   width: 15px;
@@ -372,8 +372,9 @@ main {
   color: var(--accent);
   background: radial-gradient(circle, currentColor 1px, transparent 1.2px) center / 4px 100% repeat-x;
 }
-.reasoning > summary::after {
+:is(.reasoning, .tool-chain) > summary::after {
   content: "";
+  flex: none;
   width: 6px;
   height: 6px;
   margin-inline-start: auto;
@@ -381,9 +382,17 @@ main {
   border-block-end: 1.5px solid currentColor;
   transform: rotate(-45deg);
 }
-.reasoning[open] > summary::after { transform: translateY(-2px) rotate(45deg); }
-.reasoning > summary:hover { color: var(--foreground); background: var(--hover); }
-.reasoning > summary:focus-visible { outline-offset: -2px; }
+:is(.reasoning, .tool-chain)[open] > summary::after { transform: translateY(-2px) rotate(45deg); }
+:is(.reasoning, .tool-chain) > summary:hover { color: var(--foreground); background: var(--hover); }
+:is(.reasoning, .tool-chain) > summary:focus-visible { outline-offset: -2px; }
+.tool-chain {
+  min-width: 0;
+  border: 1px solid var(--vscode-contrastBorder, var(--outline));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--surface) 55%, var(--background));
+}
+.tool-chain-count { color: var(--muted); font-weight: 400; }
+.tool-chain-body { padding: 8px 10px; border-block-start: 1px solid var(--outline); }
 .reasoning-text {
   margin-inline: 11px;
   padding-block: 8px 11px;
@@ -391,8 +400,14 @@ main {
   color: var(--foreground);
   font-size: .95em;
   line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+}
+.reasoning-text > * + * { margin-block-start: .45em; }
+.reasoning-text .reasoning-steps { padding-inline-start: 1.35em; list-style: disc; }
+.reasoning-steps > li::marker { color: var(--accent); }
+.reasoning-steps > li + li {
+  margin-block-start: 5px;
+  padding-block-start: 5px;
+  border-block-start: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--outline) 45%, transparent));
 }
 .tool-list { margin: 2px 0 8px; border: 1px solid var(--outline); border-radius: 7px; overflow: hidden; }
 .tool + .tool { border-top: 1px solid var(--outline); }

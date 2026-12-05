@@ -2,15 +2,22 @@
 
 const prophetWebview = acquireVsCodeApi();
 const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ...data });
+const prophetI18n = window.ProphetI18n ?? { language: "zh", setLanguage: () => "zh", apply() {}, t: key => key };
+const prophetT = (key, params) => prophetI18n.t(key, params);
+prophetI18n.setLanguage(document.documentElement.dataset.prophetLang);
+prophetI18n.apply(document);
+document.body.hidden = false;
 
 (() => {
   const get = id => document.getElementById(id);
+  const t = prophetT;
   const navigation = Array.from(document.querySelectorAll("[data-page]"));
   const fields = new Map(Array.from(document.querySelectorAll("[data-setting]"), field => [field.dataset.setting, field]));
   const detailTabs = Array.from(document.querySelectorAll("[data-detail]"));
-  const kind = { chat: "聊天", inline: "补全", commit: "提交信息", test: "连接测试" };
+  const kinds = ["chat", "inline", "commit", "test"];
+  const kind = new Proxy({}, { get: (_, key) => kinds.includes(key) ? t(`settings.calls.kind.${key}`) : undefined });
   const usage = new UsageView(get("page-usage"), kind);
-  const status = { complete: "完成", failed: "失败", cancelled: "已取消" };
+  const status = new Proxy({}, { get: (_, key) => ["complete", "failed", "cancelled"].includes(key) ? t(`settings.calls.status.${key}`) : undefined });
   const count = value => value?.toLocaleString() ?? "—";
   const ms = value => value == null ? "—" : `${count(value)} ms`;
   const date = value => new Date(value).toLocaleString();
@@ -28,6 +35,10 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
   let promptFolder;
   let skillsFolder;
   let skillsRequest = 0;
+  let lastSettings;
+  let lastSkills;
+  let lastCalls;
+  let lastUsage;
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -35,6 +46,97 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
     if (className) node.className = className;
     return node;
   }
+
+  // The hidden source also serves as the control's accessible description.
+  const tooltip = element("div", undefined, "settings-tooltip");
+  tooltip.setAttribute("popover", "manual");
+  tooltip.setAttribute("aria-hidden", "true");
+  tooltip.tabIndex = -1;
+  const tooltipTarget = "[data-tooltip], [aria-describedby]";
+  let tooltipAnchor;
+  let tooltipTimer;
+
+  function hideTooltip() {
+    clearTimeout(tooltipTimer);
+    tooltipAnchor = undefined;
+    if (tooltip.matches(":popover-open")) tooltip.hidePopover();
+  }
+
+  function queueTooltip(anchor, delay) {
+    clearTimeout(tooltipTimer);
+    if (anchor === tooltipAnchor && tooltip.matches(":popover-open")) return;
+    hideTooltip();
+    const hint = get(anchor.dataset.tooltip ?? anchor.getAttribute("aria-describedby"));
+    if (!hint?.hidden || !hint.textContent.trim()) return;
+    tooltipAnchor = anchor;
+    tooltipTimer = setTimeout(() => {
+      const rect = anchor.getBoundingClientRect();
+      const { clientWidth, clientHeight } = document.documentElement;
+      if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= clientHeight || anchor.getAttribute("aria-expanded") === "true") {
+        hideTooltip();
+        return;
+      }
+      const host = anchor.closest("dialog[open]") ?? document.body;
+      if (tooltip.parentElement !== host) host.append(tooltip);
+      tooltip.textContent = hint.textContent.trim();
+      tooltip.style.maxHeight = "";
+      tooltip.showPopover();
+
+      const gap = 4;
+      const edge = 8;
+      const above = rect.top - gap - edge;
+      const below = clientHeight - rect.bottom - gap - edge;
+      const placeBelow = tooltip.offsetHeight <= below || below >= above;
+      tooltip.style.maxHeight = `${Math.max(24, placeBelow ? below : above)}px`;
+      tooltip.style.left = `${Math.max(edge, Math.min(rect.left, clientWidth - tooltip.offsetWidth - edge))}px`;
+      tooltip.style.top = `${placeBelow ? rect.bottom + gap : Math.max(edge, rect.top - gap - tooltip.offsetHeight)}px`;
+    }, delay);
+  }
+
+  document.addEventListener("pointerover", event => {
+    if (event.pointerType === "touch") return;
+    if (tooltip.contains(event.target)) {
+      clearTimeout(tooltipTimer);
+      return;
+    }
+    const anchor = event.target.closest(tooltipTarget);
+    if (anchor && !anchor.contains(event.relatedTarget)) queueTooltip(anchor, 350);
+  });
+  document.addEventListener("pointerout", event => {
+    if (!tooltipAnchor || (!tooltipAnchor.contains(event.target) && !tooltip.contains(event.target))) return;
+    if (tooltipAnchor.contains(event.relatedTarget) || tooltip.contains(event.relatedTarget) || tooltipAnchor.matches(":focus-visible")) return;
+    clearTimeout(tooltipTimer);
+    tooltipTimer = setTimeout(hideTooltip, 150);
+  });
+  document.addEventListener("focusin", event => {
+    if (!event.target.matches(":focus-visible")) return;
+    const anchor = event.target.closest(tooltipTarget);
+    if (anchor) queueTooltip(anchor, 0);
+    else hideTooltip();
+  });
+  document.addEventListener("focusout", event => {
+    if (event.target === tooltipAnchor && !tooltipAnchor.matches(":hover") && !tooltip.matches(":hover")) hideTooltip();
+  });
+  document.addEventListener("pointerdown", event => {
+    if (!tooltip.contains(event.target)) hideTooltip();
+  });
+  window.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (tooltip.matches(":popover-open")) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    hideTooltip();
+  }, true);
+  window.addEventListener("scroll", event => {
+    if (event.target === tooltip) return;
+    const focused = tooltipAnchor?.matches(":focus-visible") && tooltipAnchor;
+    hideTooltip();
+    if (focused) queueTooltip(focused, 120);
+  }, true);
+  window.addEventListener("resize", hideTooltip);
+  window.addEventListener("blur", hideTooltip);
+  document.addEventListener("close", hideTooltip, true);
 
   function notice(text, error = false) {
     const output = get("settings-status");
@@ -45,6 +147,7 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
 
   function open(pageName, turnId) {
     if (!navigation.some(button => button.dataset.page === pageName)) return;
+    hideTooltip();
     if (pageName !== "usage") usage.closePicker();
     page = pageName;
     for (const button of navigation) {
@@ -77,6 +180,7 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
   }
 
   function state(data) {
+    lastSettings = data;
     for (const [key, field] of fields) {
       if (dirty.has(key) || pending.has(key)) continue;
       if (field.type === "checkbox") field.checked = data.values[key];
@@ -95,32 +199,40 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
   }
 
   function loadSkills() {
+    hideTooltip();
     get("skills-refresh").disabled = true;
     get("skills-path").hidden = true;
-    get("skills-status").textContent = "正在扫描工作区技能…";
+    get("skills-status").textContent = t("settings.skills.scanning");
     get("skills-list").hidden = get("skills-issues").hidden = true;
     postProphetMessage("settings-skills", { request: ++skillsRequest, folder: get("skills-folder").value });
   }
 
-  function showSkills({ folderPath, trusted, skills, issues }) {
+  function showSkills(data) {
+    lastSkills = data;
+    const { folderPath, trusted, skills, issues } = data;
     const workspace = get("skills-path");
     workspace.hidden = !folderPath;
     workspace.textContent = folderPath ?? "";
     get("skills-refresh").disabled = !folderPath || !trusted;
-    get("skills-status").textContent = !folderPath ? "请在 VS Code 中打开包含技能目录的工作区。"
-      : !trusted ? "请在 VS Code 中信任此工作区以加载技能。"
-      : skills.length ? `已发现 ${skills.length} 个技能。聊天中可用 $技能名 指定。`
-      : "未发现可用技能。请在 .prophet/skills 或 .agents/skills 下为每个技能创建包含 SKILL.md 的目录。";
+    get("skills-status").textContent = !folderPath ? t("settings.skills.noFolder")
+      : !trusted ? t("settings.skills.untrusted")
+      : skills.length ? "" : t("settings.skills.none");
     const list = get("skills-list");
     list.hidden = !skills.length;
     const folder = get("skills-folder").value;
-    list.replaceChildren(...skills.map(skill => {
+    list.replaceChildren(...skills.map((skill, index) => {
       const row = element("div", undefined, "setting-row");
       const summary = element("div");
-      summary.append(element("strong", skill.name), element("small", skill.description), element("small", skill.path));
-      const button = element("button", "打开文件");
+      const name = element("strong", skill.name);
+      const description = element("span", skill.description);
+      description.id = `skill-description-${index}`;
+      description.hidden = true;
+      name.dataset.tooltip = description.id;
+      summary.append(name, description, element("small", skill.path));
+      const button = element("button", t("settings.skills.open"));
       button.type = "button";
-      button.setAttribute("aria-label", `打开 ${skill.name} 的 SKILL.md`);
+      button.setAttribute("aria-label", t("settings.skills.open.aria", { name: skill.name }));
+      button.setAttribute("aria-describedby", description.id);
       button.addEventListener("click", () => postProphetMessage("settings-open-skill", { folder, path: skill.path }));
       row.append(summary, button);
       return row;
@@ -161,6 +273,7 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
   }
 
   function callRows(data) {
+    lastCalls = data;
     nextPage = data.next;
     get("calls-table").hidden = !data.calls.length;
     get("calls-empty").hidden = Boolean(data.calls.length);
@@ -190,16 +303,28 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
     const { usage } = call;
     const total = call.total ?? (usage.input != null && usage.output != null ? usage.input + usage.output : undefined);
     return [
-      ["Call ID", call.id], ["功能", kind[call.kind]], [call.kind === "chat" ? "Conversation ID" : "Session ID", call.session],
-      ["Turn ID", call.turn], ["上游调用序号", call.round], ["Model ID", call.model], ["协议", call.protocol],
-      ["配置地址", call.endpoint], ["最终请求地址", call.url], ["推理强度", call.reasoningEffort], ["思考预算", count(call.thinkingBudget)],
-      ["状态", status[call.status]], ["HTTP 状态", call.httpStatus], ["结束原因", call.finishReason], ["开始时间", date(call.createdAt)],
-      ["耗时", ms(call.duration)], ["TTFB", ms(call.ttfb)], ["TTFR", ms(call.ttfr)], ["TTFT", ms(call.ttft)],
-      ["输入 Token", count(usage.input)], ["输出 Token", count(usage.output)], ["总 Token", count(total)],
-      ["缓存读取 Token", count(usage.cached)], ["缓存写入 Token", count(usage.cacheWrite)], ["推理 Token", count(call.reasoning)],
-      ["消息数", call.messages], ["工具数", call.tools], ["响应格式", call.format], ["请求字节数", count(call.requestBytes)],
-      ["响应字节数", count(call.responseBytes)], ["响应分块数", count(call.responseChunks)], ["详细记录", call.detailed ? "已开启" : "已关闭"],
-      ["错误类型", call.errorKind], ["错误信息", call.error],
+      [t("settings.calls.field.id"), call.id], [t("settings.calls.field.kind"), kind[call.kind]],
+      [t(call.kind === "chat" ? "settings.calls.field.conversation" : "settings.calls.field.session"), call.session],
+      [t("settings.calls.field.turn"), call.turn], [t("settings.calls.field.round"), call.round],
+      [t("settings.calls.field.model"), call.model], [t("settings.calls.field.protocol"), call.protocol],
+      [t("settings.calls.field.endpoint"), call.endpoint], [t("settings.calls.field.url"), call.url],
+      [t("settings.calls.field.effort"), call.reasoningEffort],
+      [t("settings.calls.field.thinkingBudget"), count(call.thinkingBudget)],
+      [t("settings.calls.field.status"), status[call.status]], [t("settings.calls.field.httpStatus"), call.httpStatus],
+      [t("settings.calls.field.finishReason"), call.finishReason], [t("settings.calls.field.createdAt"), date(call.createdAt)],
+      [t("settings.calls.field.duration"), ms(call.duration)], [t("settings.calls.field.ttfb"), ms(call.ttfb)],
+      [t("settings.calls.field.ttfr"), ms(call.ttfr)], [t("settings.calls.field.ttft"), ms(call.ttft)],
+      [t("settings.calls.field.input"), count(usage.input)], [t("settings.calls.field.output"), count(usage.output)],
+      [t("settings.calls.field.total"), count(total)],
+      [t("settings.calls.field.cached"), count(usage.cached)], [t("settings.calls.field.cacheWrite"), count(usage.cacheWrite)],
+      [t("settings.calls.field.reasoning"), count(call.reasoning)],
+      [t("settings.calls.field.messages"), call.messages], [t("settings.calls.field.tools"), call.tools],
+      [t("settings.calls.field.format"), call.format],
+      [t("settings.calls.field.requestBytes"), count(call.requestBytes)],
+      [t("settings.calls.field.responseBytes"), count(call.responseBytes)],
+      [t("settings.calls.field.responseChunks"), count(call.responseChunks)],
+      [t("settings.calls.field.detailed"), call.detailed ? t("settings.calls.detailed.on") : t("settings.calls.detailed.off")],
+      [t("settings.calls.field.errorKind"), call.errorKind], [t("settings.calls.field.error"), call.error],
     ];
   }
 
@@ -235,29 +360,32 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
       }
       target.replaceChildren(grid);
     } else if (tab === "request" && data?.headers && data.request !== undefined) {
+      const bytes = t("settings.calls.bytes", { bytes: count(call.requestBytes) });
       target.replaceChildren(
-        element("p", `${count(call.requestBytes)} 字节${data.requestTruncated ? " · 已达到捕获上限" : ""}`),
-        element("h3", "请求头"), payload(JSON.stringify(data.headers, null, 2)),
-        element("h3", "请求体"), payload(data.requestTruncated ? data.request : prettify(data.request)),
+        element("p", data.requestTruncated ? `${bytes} · ${t("settings.calls.captureLimit")}` : bytes),
+        element("h3", t("settings.calls.headers")), payload(JSON.stringify(data.headers, null, 2)),
+        element("h3", t("settings.calls.body")), payload(data.requestTruncated ? data.request : prettify(data.request)),
       );
     } else if (tab === "response" && data?.response !== undefined) {
       const text = call.format === "JSON" && !data.responseTruncated ? prettify(data.response) : data.response;
-      target.replaceChildren(element("p", `${count(call.responseChunks)} 个分块 · ${count(call.responseBytes)} 字节${data.responseTruncated ? " · 部分捕获" : ""}`),
+      const summary = t("settings.calls.chunks", { chunks: count(call.responseChunks), bytes: count(call.responseBytes) });
+      target.replaceChildren(element("p", data.responseTruncated ? `${summary} · ${t("settings.calls.partial")}` : summary),
         payload(text));
     } else {
-      target.replaceChildren(element("p", call.detailed ? "这次调用没有可查看的内容。" : "开启详细记录后，新调用的请求和响应会显示在这里。"));
+      target.replaceChildren(element("p", call.detailed ? t("settings.calls.noContent") : t("settings.calls.needDetailed")));
     }
   }
 
   function showDetail(result) {
     if (!result || result.call.id !== activeCall) {
-      notice("这条调用记录已不可用。", true);
+      notice(t("settings.calls.unavailable"), true);
       return;
     }
     record = result;
     const detail = get("call-detail");
     get("call-detail-title").textContent = result.call.modelLabel;
-    get("call-detail-caption").textContent = `${kind[result.call.kind]} · 上游调用 ${result.call.round}`;
+    get("call-detail-caption").textContent = t("settings.calls.caption",
+      { kind: kind[result.call.kind] ?? result.call.kind, round: result.call.round });
     get("calls-table").hidden = get("calls-pagination").hidden = true;
     detail.hidden = false;
     renderDetail(detailTab);
@@ -267,10 +395,27 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
     }
   }
 
+  function relabel() {
+    hideTooltip();
+    prophetI18n.apply(document);
+    if (lastSettings) state(lastSettings);
+    if (lastSkills && page === "skills") showSkills(lastSkills);
+    if (lastCalls && page === "calls") callRows(lastCalls);
+    if (record) showDetail(record);
+    if (lastUsage) usage.update(lastUsage);
+    window.dispatchEvent(new CustomEvent("prophet:language"));
+  }
+
   window.addEventListener("message", ({ data }) => {
     switch (data.type) {
       case "settings-view": open(data.page, data.turn); break;
       case "settings-state": state(data); break;
+      case "settings-language":
+        prophetI18n.setLanguage(data.language);
+        document.documentElement.dataset.prophetLang = prophetI18n.language;
+        document.documentElement.lang = prophetI18n.language === "en" ? "en" : "zh-CN";
+        relabel();
+        break;
       case "settings-result": {
         const field = fields.get(data.key);
         if (!field) break;
@@ -279,19 +424,19 @@ const postProphetMessage = (type, data) => prophetWebview.postMessage({ type, ..
         field.disabled = false;
         const submit = field.form?.querySelector('[type="submit"]');
         if (submit) submit.disabled = false;
-        notice(data.error ?? "设置已保存。", Boolean(data.error));
+        notice(data.error ?? t("settings.saved"), Boolean(data.error));
         break;
       }
       case "settings-skills": if (data.request === skillsRequest) showSkills(data); break;
       case "settings-calls": if (data.request === listRequest) callRows(data); break;
       case "settings-call": if (data.request === detailRequest && page === "calls") showDetail(data.record); break;
-      case "settings-usage": usage.update(data.rows); break;
+      case "settings-usage": lastUsage = data.rows; usage.update(data.rows); break;
     }
   });
 
   for (const button of navigation) button.addEventListener("click", () => open(button.dataset.page));
   for (const field of fields.values()) {
-    if (field.type === "checkbox") field.addEventListener("change", () => save(field));
+    if (field.type === "checkbox" || field.tagName === "SELECT") field.addEventListener("change", () => save(field));
     else {
       field.addEventListener("input", () => dirty.add(field.dataset.setting));
       field.form.addEventListener("submit", event => {

@@ -6,6 +6,7 @@ import { activeFolder } from "./agent/prompt";
 import { WorkspacePrompts } from "./agent/workspace-prompts";
 import { Chat } from "./chat";
 import { EditorFeatures } from "./editor";
+import { t } from "./i18n";
 import { ModelManager } from "./model-manager";
 import { ChangeReview } from "./review";
 import { SettingsPanel } from "./settings-panel";
@@ -16,7 +17,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const config = vscode.workspace.getConfiguration("prophet");
   const override = config.get<string>("dataDirectory", "").trim();
   if (override && !isAbsolute(override)) {
-    throw new Error("Prophet: dataDirectory requires an absolute path. Update the user setting and reload the window.");
+    throw new Error(t("ext.activate.prefix", { message: t("ext.activate.dataDirectory") }));
   }
   const directory = override || context.globalStorageUri.fsPath;
   const approval = new TerminalApproval(context.globalState);
@@ -39,8 +40,8 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         return await handler(argument);
       } catch (error) {
-        const message = error instanceof Error ? error.message : "The operation failed.";
-        void vscode.window.showErrorMessage(`Prophet: ${message}`);
+        const message = error instanceof Error ? error.message : t("ext.activate.failed");
+        void vscode.window.showErrorMessage(t("ext.activate.prefix", { message }));
       }
     });
   context.subscriptions.push(
@@ -63,27 +64,31 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("prophet")) settings.postSettings();
       if (event.affectsConfiguration("prophet.inline.enabled")) settings.refresh();
-      if (event.affectsConfiguration("prophet.systemPrompt") || event.affectsConfiguration("prophet.useWorkspaceRules")
-        || event.affectsConfiguration("prophet.agent.autoApproveTerminal")) chat.refreshAll();
+      if (event.affectsConfiguration("prophet.ui.language")) {
+        settings.postLanguage();
+        review.setLanguage();
+        chat.reload();
+      }
+      if (event.affectsConfiguration("prophet.agent.autoApproveTerminal")) chat.refreshAll();
     }),
     register("prophet.settings", () => settings.show()),
     register("prophet.configure", () => settings.show("models")),
     register("prophet.addModel", () => settings.show("models", { add: true })),
     register("prophet.openChat", () => vscode.commands.executeCommand("prophet.chat.focus")),
     register("prophet.refreshWorkspacePrompts", async folderId => {
-      if (!vscode.workspace.isTrusted) throw new Error("Refreshing workspace prompts requires a trusted workspace.");
+      if (!vscode.workspace.isTrusted) throw new Error(t("ext.activate.trusted"));
       const folder = typeof folderId === "string"
         ? vscode.workspace.workspaceFolders?.find(item => item.uri.toString() === folderId) : activeFolder();
-      if (!folder) throw new Error("Open a workspace folder to refresh its prompts.");
+      if (!folder) throw new Error(t("ext.activate.folder"));
       await prompts.refresh(folder);
       chat.refreshAll();
-      void vscode.window.showInformationMessage(`Prophet refreshed workspace prompts for "${folder.name}".`);
+      void vscode.window.showInformationMessage(t("ext.activate.refreshed", { name: folder.name }));
     }),
     vscode.commands.registerCommand("prophet.attachExplorerResources", async (resource: vscode.Uri, selected?: vscode.Uri[]) => {
       try {
         await chat.attachExplorerResources(selected?.length ? selected : [resource]);
       } catch (error) {
-        void vscode.window.showErrorMessage(error instanceof Error ? error.message : "无法引用所选项目。");
+        void vscode.window.showErrorMessage(error instanceof Error ? error.message : t("ext.activate.referenceFailed"));
       }
     }),
     register("prophet.attachSelection", () => chat.attachSelection()),
@@ -93,19 +98,19 @@ export async function activate(context: vscode.ExtensionContext) {
     register("prophet.usage", () => settings.show("usage")),
     register("prophet.backup", async () => {
       const file = await vscode.window.showSaveDialog({
-        title: "Back up Prophet’s local database",
+        title: t("ext.activate.backupTitle"),
         defaultUri: vscode.Uri.file(join(homedir(), `prophet-backup-${Date.now()}.sqlite`)),
         filters: { SQLite: ["sqlite"] },
       });
       if (!file) return;
-      if (file.scheme !== "file") throw new Error("Choose a local file for the backup.");
+      if (file.scheme !== "file") throw new Error(t("ext.activate.backupLocal"));
       const existing = await lstat(file.fsPath).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
         return undefined;
       });
-      if (existing) throw new Error("Choose a new filename for this backup.");
+      if (existing) throw new Error(t("ext.activate.backupExists"));
       store.backup(file.fsPath);
-      void vscode.window.showInformationMessage("Prophet database backed up. Model credentials are in VS Code SecretStorage.");
+      void vscode.window.showInformationMessage(t("ext.activate.backupDone"));
     }),
   );
   return loadPrompts();

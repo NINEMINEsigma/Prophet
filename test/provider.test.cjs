@@ -80,7 +80,55 @@ test("Responses sends full local context and takes usage from the completion eve
   });
 });
 
-test("Anthropic merges partial usage and ignores thinking deltas", async () => {
+test("Responses keeps summary parts separate without duplicating deltas or final snapshots", async () => {
+  const titles = ["**Checking tooltip source wiring**", "**Checking SVG event targeting**", "**Reviewing focus behavior**", "**Checking theme tokens**"];
+  const summary = titles.map(text => ({ type: "summary_text", text }));
+  fixtures.set("/responses-summary", (_, response) => {
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(events(
+      { type: "response.reasoning_summary_text.delta", output_index: 0, summary_index: 0, delta: "**Checking tooltip " },
+      { type: "response.reasoning_summary_text.delta", output_index: 0, summary_index: 0, delta: "source wiring**" },
+      { type: "response.reasoning_summary_text.done", output_index: 0, summary_index: 0, text: titles[0] },
+      { type: "response.reasoning_summary_part.done", output_index: 0, summary_index: 0, part: summary[0] },
+      { type: "response.reasoning_summary_text.delta", output_index: 0, summary_index: 1, delta: "" },
+      { type: "response.reasoning_summary_text.done", output_index: 0, summary_index: 1, text: titles[1] },
+      { type: "response.reasoning_summary_part.done", output_index: 0, summary_index: 2, part: summary[2] },
+      { type: "response.completed", response: { output: [
+        { type: "reasoning", summary: summary.slice(0, 3) },
+        { type: "reasoning", summary: summary.slice(3) },
+        { type: "message", content: [{ type: "output_text", text: "Answer" }] },
+      ] } },
+    ));
+  });
+  const parts = [];
+  const result = await generate(config("/responses-summary", "openai-responses"), {}, messages, "", {
+    onReasoning: delta => parts.push(delta),
+  });
+  assert.deepEqual(parts.slice(0, 2), ["**Checking tooltip ", "source wiring**"]);
+  assert.equal(parts.join(""), titles.join("\n\n"));
+  assert.equal(result.text, "Answer");
+});
+
+test("Responses separates summary parts in a buffered JSON reply", async () => {
+  fixtures.set("/responses-summary-json", (_, response) => {
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ output: [
+      { type: "reasoning", summary: [
+        { type: "summary_text", text: "**First**" },
+        { type: "summary_text", text: "**Second**" },
+      ] },
+      { type: "message", content: [{ type: "output_text", text: "Answer" }] },
+    ] }));
+  });
+  const parts = [];
+  const result = await generate(config("/responses-summary-json", "openai-responses"), {}, messages, "", {
+    onReasoning: delta => parts.push(delta),
+  });
+  assert.equal(parts.join(""), "**First**\n\n**Second**");
+  assert.equal(result.text, "Answer");
+});
+
+test("Anthropic merges partial usage and keeps separate thinking blocks out of the answer", async () => {
   fixtures.set("/messages", (request, response, body) => {
     assert.equal(request.headers["x-api-key"], "test");
     assert.equal(request.headers["anthropic-version"], "2023-06-01");

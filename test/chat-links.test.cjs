@@ -8,7 +8,7 @@ const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 const markdownIt = require("markdown-it");
 
-test("chat renders standard and escaped workspace citations with the original link label", () => {
+function chatMarkdown() {
   let markdown;
   const stub = { addEventListener() {} };
   runInNewContext(readFileSync(join(__dirname, "../media/chat.js"), "utf8"), {
@@ -19,7 +19,11 @@ test("chat renders standard and escaped workspace citations with the original li
     },
     acquireVsCodeApi: () => ({ getState() {}, postMessage() {} }),
   });
+  return markdown;
+}
 
+test("chat renders standard and escaped workspace citations with the original link label", () => {
+  const markdown = chatMarkdown();
   const expected = '<a href="#" data-workspace-link="loopengine/main.py#L10" title="loopengine/main.py#L10"><code>loopengine/__main__.py:10</code></a>';
   for (const suffix of ["(loopengine/main.py#L10)", "\\(loopengine/main.py#L10)", "\\(loopengine/main.py#L10\\)"]) {
     assert.equal(markdown.renderInline("[`loopengine/__main__.py:10`]" + suffix), expected);
@@ -33,6 +37,27 @@ test("chat renders standard and escaped workspace citations with the original li
   assert.doesNotMatch(markdown.renderInline("[internal](command:3)"), /<a /);
   assert.doesNotMatch(markdown.renderInline("`[source]\\(main.py#L10)`"), /<a /);
   assert.equal(markdown.renderInline("[label]\\(literal text)"), "[label](literal text)");
+});
+
+test("compressed reasoning titles render as separate list items regardless of spacing", () => {
+  const markdown = chatMarkdown();
+  const titles = ["Diagnosing frontend rendering", "Adjusting summary separators", "Verifying summary indexing"];
+  const segments = titles.map(title => `**${title}**`);
+  for (const separator of ["", " ", "\n", "\n\n"]) {
+    const output = markdown.render(segments.join(separator), { reasoning: true });
+    assert.match(output, /^<ul class="reasoning-steps">/);
+    assert.deepEqual([...output.matchAll(/<li><strong>(.*?)<\/strong><\/li>/g)].map(match => match[1]), titles);
+  }
+});
+
+test("reasoning list formatting leaves normal replies, prose and code unchanged", () => {
+  const markdown = chatMarkdown();
+  const source = "**First**\n**Second**";
+  const prose = "Checking **this** and **that**.\n\n`**First****Second**`";
+  const code = `\`\`\`text\n${source}\n\`\`\``;
+  assert.doesNotMatch(markdown.render(source), /reasoning-steps/);
+  assert.equal(markdown.render(prose, { reasoning: true }), markdown.render(prose));
+  assert.equal(markdown.parse(code, { reasoning: true })[0].content, `${source}\n`);
 });
 
 test("clicked file links open the Markdown destination at the requested line within the workspace", async context => {

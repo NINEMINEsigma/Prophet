@@ -6,6 +6,7 @@ import { activeFolder } from "./agent/prompt";
 import { defaultMaxModelRequestsPerTurn, isModelRequestLimit } from "./agent/run";
 import { uriFor } from "./agent/tools";
 import { discoverWorkspaceSkills } from "./agent/workspace-skills";
+import { language, t } from "./i18n";
 import type { ModelManager, ModelTestResult } from "./model-manager";
 import { asObject, modelDraft, protocols, type Model } from "./models";
 import type { TerminalApproval } from "./terminal-approval";
@@ -49,14 +50,15 @@ export class SettingsPanel implements vscode.Disposable {
     }
     const media = vscode.Uri.joinPath(this.extensionUri, "media");
     const template = readFileSync(vscode.Uri.joinPath(media, "settings.html").fsPath, "utf8");
-    const panel = vscode.window.createWebviewPanel("prophet.settings", "Prophet 设置", vscode.ViewColumn.Active, {
+    const panel = vscode.window.createWebviewPanel("prophet.settings", t("settings.page.title"), vscode.ViewColumn.Active, {
       enableScripts: true, localResourceRoots: [media], retainContextWhenHidden: true,
     });
     this.panel = panel;
     panel.iconPath = vscode.Uri.joinPath(media, "prophet.svg");
     const subscription = panel.webview.onDidReceiveMessage(value => {
       void this.receive(panel, value).catch(error => {
-        void vscode.window.showErrorMessage(`Prophet: ${error instanceof Error ? error.message : "无法完成操作。"}`);
+        void vscode.window.showErrorMessage(t("ext.activate.prefix",
+          { message: error instanceof Error ? error.message : t("settings.error.operation") }));
       });
     });
     const visibility = panel.onDidChangeViewState(({ webviewPanel }) => {
@@ -76,11 +78,17 @@ export class SettingsPanel implements vscode.Disposable {
       this.panel = undefined;
     });
     const asset = (name: string) => String(panel.webview.asWebviewUri(vscode.Uri.joinPath(media, name)));
+    const ui = language();
     panel.webview.html = template.replaceAll("{{cspSource}}", panel.webview.cspSource)
+      .replaceAll("{{lang}}", ui === "en" ? "en" : "zh")
+      .replace("{{title}}", t("settings.page.title"))
+      .replace("{{i18n-script}}", asset("i18n.js"))
       .replace("{{models-style}}", asset("models.css"))
       .replace("{{models-script}}", asset("models.js"))
       .replace("{{settings-style}}", asset("settings.css"))
+      .replace("{{dropdown-style}}", asset("dropdown.css"))
       .replace("{{usage-script}}", asset("usage.js"))
+      .replace("{{dropdown-script}}", asset("dropdown.js"))
       .replace("{{settings-script}}", asset("settings.js"));
   }
 
@@ -102,20 +110,24 @@ export class SettingsPanel implements vscode.Disposable {
     this.openAdd = false;
   }
 
+  postLanguage() {
+    if (!this.ready || !this.panel) return;
+    void this.panel.webview.postMessage({ type: "settings-language", language: language() });
+  }
+
   postSettings() {
     if (!this.ready || !this.panel) return;
     const config = vscode.workspace.getConfiguration("prophet");
     void this.panel.webview.postMessage({
       type: "settings-state",
       values: {
+        "ui.language": config.get("ui.language", "auto"),
         "agent.autoApproveTerminal": this.terminalApproval.automatic,
         "agent.maxModelRequestsPerTurn": config.get("agent.maxModelRequestsPerTurn", defaultMaxModelRequestsPerTurn),
         "inline.enabled": config.get("inline.enabled", false),
         "provider.requestTimeoutSeconds": config.get("provider.requestTimeoutSeconds", 3600),
         "provider.streamIdleTimeoutSeconds": config.get("provider.streamIdleTimeoutSeconds", 1800),
         "provider.detailedLogging": this.models.detailedLogging(),
-        useWorkspaceRules: config.get("useWorkspaceRules", false),
-        systemPrompt: config.get("systemPrompt", ""),
         dataDirectory: config.get("dataDirectory", ""),
       },
       dataFile: this.store.filename,
@@ -131,36 +143,37 @@ export class SettingsPanel implements vscode.Disposable {
 
   private async updateSetting(key: unknown, value: unknown) {
     switch (key) {
+      case "ui.language":
+        if (value !== "auto" && value !== "zh-cn" && value !== "en") throw new Error(t("settings.error.language"));
+        await vscode.workspace.getConfiguration("prophet").update(key, value, vscode.ConfigurationTarget.Global);
+        this.postLanguage();
+        return;
       case "agent.maxModelRequestsPerTurn":
-        if (!isModelRequestLimit(value)) throw new Error("请输入 0 或正整数作为每轮模型请求上限。");
+        if (!isModelRequestLimit(value)) throw new Error(t("settings.error.requestLimit"));
         break;
       case "provider.detailedLogging":
-        if (typeof value !== "boolean") throw new Error("请选择开启或关闭。");
+        if (typeof value !== "boolean") throw new Error(t("settings.error.boolean"));
         this.models.setDetailedLogging(value);
         return;
       case "agent.autoApproveTerminal":
-        if (typeof value !== "boolean") throw new Error("Expected a boolean setting.");
+        if (typeof value !== "boolean") throw new Error(t("settings.error.boolean"));
         await this.terminalApproval.setAutomatic(value);
         this.refreshChat();
         return;
       case "inline.enabled":
-      case "useWorkspaceRules":
-        if (typeof value !== "boolean") throw new Error("请选择开启或关闭。");
+        if (typeof value !== "boolean") throw new Error(t("settings.error.boolean"));
         break;
       case "provider.requestTimeoutSeconds":
       case "provider.streamIdleTimeoutSeconds":
         if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 2_147_483) {
-          throw new Error("请输入 0 到 2,147,483 之间的整秒数。");
+          throw new Error(t("settings.error.timeout"));
         }
         break;
       case "dataDirectory":
-        if (typeof value !== "string" || (value.trim() && !isAbsolute(value.trim()))) throw new Error("请输入绝对路径。");
+        if (typeof value !== "string" || (value.trim() && !isAbsolute(value.trim()))) throw new Error(t("settings.error.dataDirectory"));
         value = value.trim();
         break;
-      case "systemPrompt":
-        if (typeof value !== "string") throw new Error("请输入提示词。");
-        break;
-      default: throw new Error("未知的 Prophet 设置。");
+      default: throw new Error(t("settings.error.unknown"));
     }
     await vscode.workspace.getConfiguration("prophet").update(key, value, vscode.ConfigurationTarget.Global);
   }
@@ -168,7 +181,7 @@ export class SettingsPanel implements vscode.Disposable {
   private profile(message: Record<string, unknown>) {
     const model = this.models.list().find(candidate => candidate.id === message.id);
     if (!model || revision(model) !== message.revision) {
-      throw new Error("This model changed in another window. Cancel to reload its current settings.");
+      throw new Error(t("models.error.changed"));
     }
     return model;
   }
@@ -193,7 +206,7 @@ export class SettingsPanel implements vscode.Disposable {
           void panel.webview.postMessage({ type: "settings-result", key: message.key });
         } catch (error) {
           void panel.webview.postMessage({ type: "settings-result", key: message.key,
-            error: error instanceof Error ? error.message : "无法保存设置。" });
+            error: error instanceof Error ? error.message : t("settings.error.save") });
         }
         this.postSettings();
         return;
@@ -244,7 +257,7 @@ export class SettingsPanel implements vscode.Disposable {
         const value = await this.models.secret(this.profile(message));
         if (panel === this.panel) void panel.webview.postMessage({ ...selection, value });
       } catch {
-        if (panel === this.panel) void panel.webview.postMessage({ ...selection, error: "无法读取已保存的凭据，请重新填写 API Key。" });
+        if (panel === this.panel) void panel.webview.postMessage({ ...selection, error: t("models.error.credentials") });
       }
       return;
     }
@@ -259,7 +272,7 @@ export class SettingsPanel implements vscode.Disposable {
       return;
     }
     if (this.operation) {
-      void panel.webview.postMessage({ type: "result", action: type, requestId, error: "另一个模型操作仍在进行。" });
+      void panel.webview.postMessage({ type: "result", action: type, requestId, error: t("models.error.busy") });
       return;
     }
     const operation: ModelOperation = { requestId, action: type, controller: new AbortController() };
@@ -276,32 +289,32 @@ export class SettingsPanel implements vscode.Disposable {
         case "save": {
           const previous = message.id === undefined ? undefined : this.profile(message);
           const id = await this.models.saveProfile(message.form, previous);
-          result({ id, text: "模型已保存。" });
+          result({ id, text: t("models.status.saved") });
           break;
         }
         case "test": {
           if (message.id !== undefined) this.profile(message);
           const testResult = await this.models.testProfile(message.form, operation.controller.signal);
-          result({ text: "连接成功，模型已返回回复。", testResult });
+          result({ text: t("models.status.testOk"), testResult });
           break;
         }
         case "discover": {
           const models = await this.models.discoverProfile(message.form, operation.controller.signal);
-          result({ models, text: models.length ? `已获取 ${models.length} 个模型，可在模型名称中选择。` : "服务返回了空模型列表。" });
+          result({ models, text: models.length ? t("models.status.discovered", { count: models.length }) : t("models.status.discoveredEmpty") });
           break;
         }
         case "chat":
           this.models.select("chat", this.profile(message).id);
-          result({ text: "Chat model updated." });
+          result({ text: t("models.status.chatUpdated") });
           break;
         case "inline": {
           const enabled = await this.models.useForInline(this.profile(message));
-          result({ text: enabled ? "Inline model updated." : "Inline model selected. Completions are disabled." });
+          result({ text: enabled ? t("models.status.inlineUpdated") : t("models.status.inlineDisabled") });
           break;
         }
         case "remove": {
           const removed = await this.models.removeProfile(this.profile(message));
-          result({ removed, text: removed ? "Model removed." : undefined });
+          result({ removed, text: removed ? t("models.status.removed") : undefined });
           break;
         }
         case "import": result(await this.models.importProfiles() ?? {}); break;
@@ -311,7 +324,7 @@ export class SettingsPanel implements vscode.Disposable {
     } catch (error) {
       if (this.operation === operation) {
         this.refresh();
-        result({ error: error instanceof Error ? error.message : "Prophet could not complete the operation." });
+        result({ error: error instanceof Error ? error.message : t("ext.chat.error.generic") });
       }
     } finally {
       if (this.operation === operation) this.operation = undefined;

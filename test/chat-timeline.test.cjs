@@ -95,10 +95,39 @@ test("the final reply folds earlier activity in order and preserves expanded too
   assert.equal(node.open, true);
 });
 
-test("failed, stopped and interrupted turns remain unfolded, as do replies without tools", () => {
+for (const status of ["cancelled", "interrupted", "running"]) {
+  test(`inactive turns marked ${status} fold tool activity without a final reply`, () => {
+    const renderTimeline = timelineRenderer();
+    const list = { node: new TestElement("div"), entries: [] };
+    const parts = timeline.slice(0, 4);
+    renderTimeline(list, parts, activity, true, "running");
+    assert.equal(list.chain, undefined);
+    const entries = list.node.children.slice();
+
+    renderTimeline(list, parts, activity, false, status);
+    const { node, body, count } = list.chain;
+    assert.equal(node.open, false);
+    assert.equal(count.textContent, "chat.tool.chain.count:2");
+    assert.deepEqual(list.node.children, [node]);
+    assert.deepEqual(body.children, entries);
+  });
+}
+
+test("an interrupted turn keeps partial output after the last tool visible", () => {
+  const renderTimeline = timelineRenderer();
+  const list = { node: new TestElement("div"), entries: [] };
+  const parts = [...timeline.slice(0, 5), { kind: "text", text: "Partial reply" }];
+  renderTimeline(list, parts, activity, false, "interrupted");
+  const [chain, reasoning, reply] = list.node.children;
+  assert.equal(chain, list.chain.node);
+  assert.equal(reasoning, list.entries[4].node);
+  assert.equal(reply.innerHTML, "<p>Partial reply</p>\n");
+});
+
+test("failed turns, tool-free replies and completed tool-only replies remain unfolded", () => {
   const renderTimeline = timelineRenderer();
   for (const [parts, status] of [
-    [timeline, "failed"], [timeline, "cancelled"], [timeline, "interrupted"],
+    [timeline, "failed"], [timeline.slice(4), "cancelled"], [timeline.slice(4), "interrupted"],
     [timeline.slice(4), "complete"], [timeline.slice(0, 5), "complete"],
   ]) {
     const list = { node: new TestElement("div"), entries: [] };

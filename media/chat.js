@@ -904,11 +904,13 @@
     return { node, update };
   }
 
-  function completedToolChain(timeline, status) {
-    if (status !== "complete") return;
+  function foldableToolChain(timeline, running, status) {
+    // A restored turn can still have a "running" status without an active request.
+    if (running || status === "failed") return;
     const end = timeline.findLastIndex(part => part.kind === "tool") + 1;
-    // Keep the final response (and any reasoning that follows the last tool) visible.
-    if (!end || !timeline.slice(end).some(part => part.kind === "text" && part.text.trim())) return;
+    if (!end) return;
+    // Completed turns still need a final response; stopped or interrupted turns may not have one.
+    if (status === "complete" && !timeline.slice(end).some(part => part.kind === "text" && part.text.trim())) return;
     return { end, count: timeline.filter(part => part.kind === "tool").length };
   }
 
@@ -918,7 +920,7 @@
   }
 
   function renderTimeline(list, timeline, activity, running, status) {
-    const fold = completedToolChain(timeline, status);
+    const fold = foldableToolChain(timeline, running, status);
     if (fold && !list.chain) {
       const node = element("details", "tool-chain");
       const summary = element("summary");

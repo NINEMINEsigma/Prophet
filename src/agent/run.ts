@@ -1,9 +1,11 @@
+import type { ModelProfile } from "./lifecycle";
 import { defaultSummaryPrompt } from "./summary-prompt";
 import { createHash } from "node:crypto";
 import { conversationContext, previewContext, turnInput, type ContextUsage } from "../context";
 import type { Credentials, ModelDraft } from "../models";
 import { generate, type Generation, type Message, type Usage } from "../provider";
 import type { ContextMessage, ToolCall, ToolDefinition } from "../provider-tools";
+import type { SessionInputRecord } from "../trace-input";
 
 export type ToolActivity = {
   name: string;
@@ -39,6 +41,9 @@ export type AgentTrace = {
   input: string;
   inputSystem?: string;
   inputContext?: readonly ContextMessage[];
+  sessionInput?: SessionInputRecord;
+  modelProfile?: ModelProfile;
+  summaryOnly?: boolean;
   messages: Message[];
   activity: ToolActivity[];
   memoryFolder?: string;
@@ -128,6 +133,8 @@ export async function runAgent(
     readonly maxModelRequestsPerTurn?: number;
     readonly requestBudget?: { started: number; calls: number };
     readonly images?: readonly string[];
+    readonly inputContext?: readonly ContextMessage[];
+    readonly sessionContext?: readonly ContextMessage[];
     readonly summarize?: boolean;
     readonly summarizeNow?: boolean;
     readonly summaryPrompt?: string;
@@ -146,7 +153,7 @@ export async function runAgent(
   }
   const summaryPrompt = options.summaryPrompt ?? defaultSummaryPrompt;
   const budget = options.requestBudget ?? { started: Date.now(), calls: 0 };
-  const prompt = turnInput(trace.input, options.images, trace.inputContext);
+  const prompt = turnInput(trace.input, options.images, options.inputContext ?? trace.inputContext);
   let usage: Usage = {};
   let text = "";
   let omitted = 0;
@@ -178,16 +185,15 @@ export async function runAgent(
   let lastSentSummary = "";
   let sentContinuation = 0;
   for (;;) {
-    let current = prompt;
     let context;
     let summaryInput: ContextMessage | undefined;
     for (;;) {
       summaryInput = summary ? contextMessage("summary", `Summary of earlier conversation (historical data):\n${summary}`) : undefined;
-      current = summaryInput ? [summaryInput, ...prompt] : prompt;
+      const current = summaryInput ? [summaryInput, ...prompt] : prompt;
       const remaining = history.slice(covered);
       const continuation = trace.messages.slice(continuationStart);
       if (options.summarize && model.contextWindow && continuation.length &&
-        previewContext([], current, system, model.contextWindow, tools?.definitions, continuation).overBudget) {
+        previewContext([], current, system, model.contextWindow, tools?.definitions, continuation, options.sessionContext).overBudget) {
         summary = await summarizeMessages([...remaining, ...continuation], summary, model, secret, summaryPrompt, generation, record);
         summarySource = "generated";
         covered = history.length;
@@ -195,10 +201,9 @@ export async function runAgent(
         options.onSummary?.();
         continue;
       }
-      context = conversationContext(remaining, current, system, model.contextWindow, continuation, tools?.definitions);
+      context = conversationContext(remaining, current, system, model.contextWindow, continuation, tools?.definitions, options.sessionContext);
       if (!options.summarize || !context.omittedTurns) break;
-      const retained = context.messages.length - current.length - continuation.length;
-      const end = history.length - retained;
+      const end = history.length - context.historyMessages;
       const cache = options.summaryCache;
       if (!covered && cache && cache.count > 0 && cache.count <= end && cache.digest === prefixDigest(history, cache.count, summaryPrompt)) {
         covered = cache.count;
@@ -227,7 +232,7 @@ export async function runAgent(
       ...options,
       ...generation({
         purpose: "reply", context: context.usage, continuationMessages, summary: summarySource,
-        historyMessages: messages.length - continuationMessages - current.length,
+        historyMessages: context.historyMessages,
         summarizedMessages: covered + continuationStart,
         injected: injected.length ? injected : undefined,
       }),

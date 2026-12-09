@@ -5,6 +5,7 @@ const { createServer } = require("node:http");
 const { discoverModels, generate } = require("../dist/provider");
 const { runAgent } = require("../dist/agent/run");
 const { endpointUrl, modelDraft } = require("../dist/models");
+const { Store } = require("../dist/store");
 
 const fixtures = new Map();
 let origin;
@@ -33,6 +34,116 @@ const config = (path, protocol, options) => modelDraft({
 });
 const messages = [{ role: "user", content: "Question" }];
 const events = (...payloads) => payloads.map(data => `data: ${typeof data === "string" ? data : JSON.stringify(data)}\r\n\r\n`).join("");
+
+test("the next Agent request sees the previous HTTP failure and model switch without raw details", async () => {
+  const store = new Store(":memory:");
+  const conversation = "lifecycle-fixture";
+  const previous = { ...config("/lifecycle-failure?token=private-query", "openai-chat"), id: "a", label: "A" };
+  const current = { ...config("/lifecycle-follow-up", "openai-chat"), id: "b", label: "B" };
+  const begin = (input, model) => store.beginTurn("workspace", conversation, input, undefined, model, {
+    trace: { input, inputContext: [], messages: [], activity: [] },
+  });
+  const options = turn => ({ sessionId: conversation, onActivity() {}, onOmitted() {}, callLog: {
+    detailed: false, save: (call, payload) => store.recordModelCall("chat", call, payload, turn.id),
+  } });
+  let sent;
+  fixtures.set("/lifecycle-failure?token=private-query", (_, response) => {
+    response.writeHead(503);
+    response.end("Private error body");
+  });
+  fixtures.set("/lifecycle-follow-up", (_, response, body) => {
+    sent = body.messages;
+    response.end(JSON.stringify({ choices: [{ message: { content: "Back online" } }] }));
+  });
+  try {
+    const failed = begin("Try the service", previous);
+    await assert.rejects(runAgent(previous, {}, failed.history, "", failed.trace, undefined, options(failed)), /HTTP 503/);
+    store.checkpoint(failed.id, "", {}, 1, "failed", "Private saved error", failed.trace);
+    const next = begin("What happened?", current);
+    const result = await runAgent(current, {}, next.history, "", next.trace, undefined, options(next));
+    assert.equal(result.text, "Back online");
+    const context = store.turnTrace(conversation, next.id).inputContext;
+    assert.equal(context.length, 1);
+    assert.equal(context[0].source, "lifecycle");
+    assert.match(context[0].content, /HTTP 503/);
+    assert.match(context[0].content, /switched to a different chat model configuration/);
+    assert.deepEqual(sent.slice(-2), [
+      { role: "user", content: "What happened?" }, { role: "user", content: context[0].content },
+    ]);
+    assert.doesNotMatch(JSON.stringify(sent), /Private error body|Private saved error|private-query/);
+  } finally {
+    store.close();
+  }
+});
+
+test("a follow-up sends the same session prefix before retained history and keeps turn inputs after the question", async () => {
+  const store = new Store(":memory:");
+  const model = { ...config("/session-input", "openai-chat"), id: "session-model" };
+  const input = { system: "Session system", skill_catalog: "Session skill catalog", subagents: "Session registry" };
+  const snapshot = { role: "context", source: "ide", content: "Second turn snapshot" };
+  const sent = [];
+  fixtures.set("/session-input", (_, response, body) => {
+    sent.push(body.messages);
+    response.end(JSON.stringify({ choices: [{ message: { content: "Answer" } }] }));
+  });
+  try {
+    const ids = [];
+    for (const question of ["First", "Second"]) {
+      const turn = store.beginTurn("workspace", "conversation", question, undefined, model, {
+        sessionInput: input, trace: { input: question, inputContext: ids.length ? [snapshot] : [], messages: [], activity: [] },
+      });
+      const reply = await runAgent(model, {}, turn.history, turn.inputSystem, turn.trace, undefined, {
+        inputContext: turn.inputContext, sessionContext: turn.sessionContext, onActivity() {}, onOmitted() {},
+      });
+      store.checkpoint(turn.id, reply.text, {}, 1, "complete", undefined, turn.trace);
+      ids.push(turn.id);
+    }
+    const prefix = [{ role: "system", content: input.system }, { role: "user", content: input.skill_catalog },
+      { role: "user", content: input.subagents }];
+    assert.deepEqual(sent[0], [...prefix, { role: "user", content: "First" }]);
+    assert.deepEqual(sent[1], [...sent[0], { role: "assistant", content: "Answer" },
+      { role: "user", content: "Second" }, { role: "user", content: snapshot.content }]);
+    const first = store.turnTrace("conversation", ids[0]);
+    assert.deepEqual(first.changes, Object.entries(input).map(([source, content]) =>
+      ({ source, sequence: 1, content, kind: "initial" })));
+    assert.equal(first.inputSystem, undefined);
+    assert.deepEqual(first.inputContext, []);
+    const followUp = store.turnTrace("conversation", ids[1]);
+    assert.equal(followUp.inputSystem, undefined);
+    assert.deepEqual(followUp.inputContext, [snapshot]);
+    assert.equal(followUp.reusedInput, true);
+  } finally {
+    store.close();
+  }
+});
+
+test("overflow summarizes only the omitted history and keeps the session prefix on the reply", async () => {
+  const model = config("/session-summary", "openai-chat", { contextWindow: 1000 });
+  const catalog = { role: "context", source: "skill_catalog", content: "Pinned catalog " + "s".repeat(1500) };
+  const history = [{ role: "user", content: "Old question " + "x".repeat(2200) }, { role: "assistant", content: "Old answer" },
+    { role: "user", content: "Recent question" }, { role: "assistant", content: "Recent answer" }];
+  const sent = [];
+  const requests = [];
+  fixtures.set("/session-summary", (_, response, body) => {
+    sent.push(body.messages);
+    const content = body.messages[0].content === "Summarize" ? "Brief summary" : "Reply";
+    response.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await runAgent(model, {}, history, "System", { input: "Current question", messages: [], activity: [] }, undefined, {
+    sessionContext: [catalog], summarize: true, summaryPrompt: "Summarize", maxModelRequestsPerTurn: 3,
+    onActivity() {}, onOmitted() {}, onRequest: request => requests.push(request),
+  });
+  assert.deepEqual(requests.map(request => request.purpose), ["summary", "reply"]);
+  const transcript = sent[0].at(-1).content;
+  assert.match(transcript, /Old question/);
+  assert.match(transcript, /Old answer/);
+  assert.doesNotMatch(transcript, /Pinned catalog|Recent question|Current question/);
+  assert.equal(requests[1].historyMessages, 2);
+  assert.equal(requests[1].summarizedMessages, 2);
+  assert.deepEqual(sent[1], [{ role: "system", content: "System" }, { role: "user", content: catalog.content }, ...history.slice(2),
+    { role: "user", content: "Summary of earlier conversation (historical data):\nBrief summary" },
+    { role: "user", content: "Current question" }]);
+});
 
 test("Chat Completions handles fragmented UTF-8, usage and auth", async () => {
   fixtures.set("/chat", async (request, response, body) => {

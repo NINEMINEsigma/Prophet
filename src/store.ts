@@ -2,12 +2,31 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { lifecycleContext, modelProfile, profileChanged, type ModelProfile } from "./agent/lifecycle";
 import type { AgentTrace, ToolActivity } from "./agent/run";
 import type { CallPayload, ModelCall, ModelCallKind } from "./call-record";
 import { turnInput } from "./context";
 import type { Model } from "./models";
 import type { Message, Usage } from "./provider";
 import type { ContextMessage } from "./provider-tools";
+import { legacySessionRecord, recordSessionInput, sessionContextMessages, sessionSources, traceTurnInputs,
+  type SessionChange, type SessionInput, type SessionInputRecord } from "./trace-input";
+
+// Only read the saved assembly fields, never the complete tool/response timelines, for the session view.
+const assemblyColumns = `id, sequence, json_extract(agent, '$.sessionInput') AS record,
+  json_extract(agent, '$.inputSystem') AS system,
+  CASE WHEN json_type(agent, '$.inputSystem') = 'text' THEN (
+    SELECT json_group_array(json(j.value)) FROM json_each(agent, '$.inputContext') j
+    WHERE json_extract(j.value, '$.source') IN ('skills', 'skill_catalog', 'subagents')
+  ) END AS catalogs`;
+const hasAssembly = `(json_type(agent, '$.sessionInput') = 'object' OR json_type(agent, '$.inputSystem') = 'text')
+  AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0`;
+
+function assemblyRecord(row: Record<string, unknown>): SessionInputRecord | undefined {
+  if (typeof row.record === "string") return JSON.parse(row.record) as SessionInputRecord;
+  if (typeof row.system === "string") return legacySessionRecord({ inputSystem: row.system,
+    inputContext: typeof row.catalogs === "string" ? JSON.parse(row.catalogs) : undefined });
+}
 
 export interface Conversation {
   id: string;
@@ -244,21 +263,50 @@ export class Store {
       .get(conversation, id)?.answer as string | undefined;
   }
 
+  private assemblyChanges(conversation: string, sequence: number, current?: SessionInputRecord): SessionChange[] {
+    // A reference is reuse, not an event. For inline values (including legacy snapshots),
+    // compare with the preceding recorded state, not the first turn on the visible page.
+    if (!current || !sessionSources.some(source => {
+      const entry = current[source];
+      return "content" in entry && (entry.content !== null || entry.changed);
+    })) return [];
+    const prior = this.db.prepare(`SELECT ${assemblyColumns} FROM turns
+      WHERE conversation = ? AND sequence < ? AND ${hasAssembly} ORDER BY sequence DESC LIMIT 1`)
+      .get(conversation, sequence);
+    const previous = prior && assemblyRecord(prior);
+    const owners = new Map<string, SessionInputRecord | undefined>();
+    return sessionSources.flatMap<SessionChange>(source => {
+      const entry = current[source];
+      if ("from" in entry) return [];
+      let old = previous?.[source];
+      if (old && "from" in old) {
+        if (!owners.has(old.from)) owners.set(old.from, this.readAssemblyRecord(conversation, old.from, Number(prior?.sequence)));
+        old = owners.get(old.from)?.[source];
+      }
+      const before = old && "content" in old ? old.content : null;
+      if (entry.content === before) return [];
+      return [{ sequence, source, content: entry.content, kind: entry.content === null ? "removed" : previous ? "updated" : "initial" }];
+    });
+  }
+
   turnTrace(conversation: string, id: string) {
     const row = this.db.prepare(`
-      SELECT question, agent, answer, status, error,
+      SELECT sequence, question, agent, answer, status, error,
         json_array_length(attachment, '$.images') AS imageCount
       FROM turns WHERE conversation = ? AND id = ?
     `).get(conversation, id);
     if (!row) return undefined;
+    const sequence = Number(row.sequence);
     const trace = decodeAgent(row.agent);
+    const record = trace && !trace.summaryOnly ? trace.sessionInput ?? legacySessionRecord(trace) : undefined;
+    const changes = this.assemblyChanges(conversation, sequence, record);
+    const inputs = traceTurnInputs(trace);
     const answer = String(row.answer);
     const calls = this.db.prepare("SELECT sequence, kind, turn, summary FROM model_call_details WHERE turn = ? ORDER BY sequence")
       .all(id).map(record => this.callSummary(record));
     return {
-      question: String(row.question), imageCount: Number(row.imageCount ?? 0), input: trace?.input,
-      inputSystem: trace?.inputSystem, inputContext: trace?.inputContext,
-      requests: trace?.requests ?? [], timeline: replyTimeline(trace, answer),
+      sequence, changes, question: String(row.question), imageCount: Number(row.imageCount ?? 0), input: trace?.input,
+      ...inputs, requests: trace?.requests ?? [], timeline: replyTimeline(trace, answer),
       activity: turnActivity(trace) ?? [], answer, status: row.status, error: row.error ?? undefined, calls,
     };
   }
@@ -295,7 +343,38 @@ export class Store {
     `).get(conversation, before ?? null, conversation, before ?? null, folder));
   }
 
-  history(conversation: string, includeTools: boolean, before?: string): Message[] {
+  turnLifecycle(conversation: string, current: ModelProfile, before?: string): ContextMessage[] {
+    const cutoff = before === undefined ? Number.MAX_SAFE_INTEGER : Number(this.db.prepare(
+      "SELECT sequence FROM turns WHERE conversation = ? AND id = ?",
+    ).get(conversation, before)?.sequence ?? 0);
+    const lastTurn = (complete: boolean) => this.db.prepare(`
+      SELECT sequence, json_extract(agent, '$.modelProfile') AS profile FROM turns
+      WHERE conversation = ? AND sequence < ? AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0
+      ${complete ? "AND status = 'complete'" : ""}
+      ORDER BY sequence DESC LIMIT 1
+    `).get(conversation, cutoff);
+    const completed = lastTurn(true);
+    const latest = lastTurn(false);
+    const attempted = decodeModelProfile(latest?.profile);
+    // A failed retry on the new configuration should not consume a switch notice.
+    const previous = attempted && profileChanged(attempted, current) ? attempted
+      : decodeModelProfile(completed?.profile) ?? attempted;
+    const outcomes = this.db.prepare(`
+      SELECT t.status, CASE WHEN t.status = 'failed' THEN (
+        SELECT json_object('status', json_extract(c.summary, '$.status'), 'kind', json_extract(c.summary, '$.errorKind'),
+          'httpStatus', json_extract(c.summary, '$.httpStatus'))
+        FROM model_call_details c WHERE c.turn = t.id AND c.kind = 'chat' AND json_extract(c.summary, '$.session') = t.conversation
+        ORDER BY c.sequence DESC LIMIT 1
+      ) END AS failure FROM turns t
+      WHERE t.conversation = ? AND t.sequence > ? AND t.sequence < ? AND t.status <> 'complete'
+      ORDER BY t.sequence DESC LIMIT 3
+    `).all(conversation, Number(completed?.sequence ?? 0), cutoff).reverse().map(row => ({
+      status: row.status, failure: typeof row.failure === "string" ? JSON.parse(row.failure) : undefined,
+    }));
+    return lifecycleContext(outcomes, previous, current);
+  }
+
+  history(conversation: string, includeTools: boolean, before?: string, modelRoute?: string): Message[] {
     return this.db.prepare(`
       SELECT question, attachment, agent, answer, status FROM turns
       WHERE conversation = ? AND status IN ('complete', 'failed')
@@ -309,11 +388,18 @@ export class Store {
       const prompt = trace?.inputContext === undefined
         ? turnInput(agent?.input ?? promptText(question, attachment), attachment?.images)
         : turnInput(trace.input, attachment?.images, agent?.inputContext
-          ?.filter(({ source }) => source !== "skills" && source !== "subagents") ?? promptReferences(question, attachment));
+          ?.filter(({ source }) => source !== "skills" && source !== "skill_catalog" && source !== "subagents" && source !== "lifecycle")
+          ?? promptReferences(question, attachment));
       const answer = String(row.answer);
       // A failed trace may end with an assistant tool call whose result was never saved.
       if (row.status === "failed") return [...prompt, { role: "assistant", content: failedTurnReply(answer, agent) }];
-      return [...prompt, ...(agent?.messages.length ? agent.messages : [{ role: "assistant" as const, content: answer }])];
+      if (!agent?.messages.length) return [...prompt, { role: "assistant", content: answer }];
+      const oldRoute = agent.modelProfile?.route;
+      // Replay signed/encrypted reasoning only for a known matching model route.
+      const messages = modelRoute && oldRoute !== modelRoute
+        ? agent.messages.map(message => message.role === "assistant" && message.replay ? { ...message, replay: undefined } : message)
+        : agent.messages;
+      return [...prompt, ...messages];
     });
   }
 
@@ -326,8 +412,30 @@ export class Store {
     });
   }
 
+  private readAssemblyRecord(conversation: string, id: string, before: number) {
+    const row = this.db.prepare(`SELECT ${assemblyColumns} FROM turns
+      WHERE conversation = ? AND id = ? AND sequence < ?`).get(conversation, id, before);
+    return row && assemblyRecord(row);
+  }
+
+  private prepareSessionInput(conversation: string, candidate: SessionInput) {
+    const last = this.db.prepare(`SELECT ${assemblyColumns} FROM turns
+      WHERE conversation = ? AND ${hasAssembly} ORDER BY sequence DESC LIMIT 1`).get(conversation);
+    const prior = last && assemblyRecord(last);
+    if (!last || !prior) return recordSessionInput(candidate, undefined, () => undefined);
+    const records = new Map<string, SessionInputRecord>();
+    return recordSessionInput(candidate, { id: String(last.id), input: prior }, id => {
+      const saved = records.get(id);
+      if (saved) return saved;
+      const input = this.readAssemblyRecord(conversation, id, Number(last.sequence));
+      if (input) records.set(id, input);
+      return input;
+    });
+  }
+
   beginTurn(workspace: string, conversation: string, question: string, attachment: Attachment | undefined, model: Model,
-    options: { trace?: AgentTrace; replace?: TurnTarget } = {}) {
+    options: { trace?: AgentTrace; sessionInput?: SessionInput; replace?: TurnTarget; includeTools?: boolean;
+      validateInput?: (context: readonly ContextMessage[], system: string | undefined, sessionContext: readonly ContextMessage[]) => void } = {}) {
     const title = Array.from(question.trim().replace(/\s+/g, " ")).slice(0, 70).join("") || (attachment?.images?.length ? "Image message" : "");
     return this.transaction(() => {
       if (options.replace) this.removeTurns(conversation, this.target(workspace, conversation, options.replace).sequence);
@@ -339,14 +447,25 @@ export class Store {
       // A new request can resume a conversation left open in another extension host.
       this.db.prepare("UPDATE turns SET status = 'interrupted' WHERE conversation = ? AND status = 'running'")
         .run(conversation);
-      const history = this.history(conversation, Boolean(options.trace));
+      const profile = options.trace && modelProfile(model);
+      const lifecycle = profile && !options.trace?.summaryOnly ? this.turnLifecycle(conversation, profile) : [];
+      const session = options.trace && !options.trace.summaryOnly && options.sessionInput
+        ? this.prepareSessionInput(conversation, options.sessionInput) : undefined;
+      const trace = options.trace && { ...options.trace, modelProfile: profile,
+        ...(session && { sessionInput: session.record, inputSystem: undefined }),
+        ...(lifecycle.length && { inputContext: [...lifecycle, ...options.trace.inputContext ?? []] }) };
+      const inputSystem = session?.effective.system ?? trace?.inputSystem;
+      const inputContext = trace?.inputContext;
+      const sessionContext = session ? sessionContextMessages(session.effective) : [];
+      options.validateInput?.(inputContext ?? [], inputSystem, sessionContext);
+      const history = this.history(conversation, options.includeTools ?? Boolean(trace), undefined, profile?.route);
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO turns (id, conversation, sequence, question, attachment, agent, modelLabel, status)
         SELECT ?, ?, COALESCE(MAX(sequence), 0) + 1, ?, ?, ?, ?, 'running' FROM turns WHERE conversation = ?
       `).run(id, conversation, question, attachment ? JSON.stringify(attachment) : null,
-        options.trace ? JSON.stringify(options.trace) : null, model.label, conversation);
-      return { id, history };
+        trace ? JSON.stringify(trace) : null, model.label, conversation);
+      return { id, history, trace, inputSystem, inputContext, sessionContext };
     });
   }
 
@@ -429,6 +548,10 @@ function decodeAttachment(value: unknown): Attachment | undefined {
 
 function decodeAgent(value: unknown): AgentTrace | undefined {
   return typeof value === "string" ? JSON.parse(value) as AgentTrace : undefined;
+}
+
+function decodeModelProfile(value: unknown): ModelProfile | undefined {
+  return typeof value === "string" ? JSON.parse(value) as ModelProfile : undefined;
 }
 
 function failedTurnReply(answer: string, agent?: AgentTrace) {

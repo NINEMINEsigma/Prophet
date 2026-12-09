@@ -66,16 +66,15 @@ export const workspaceSkillInstructions = [
 ].join("\n\n");
 
 export async function workspaceSkillContext(folder: vscode.WorkspaceFolder, skills: readonly WorkspaceSkill[], question: string) {
-  if (!skills.length) return "";
+  if (!skills.length) return { catalog: null, instructions: "" };
   const mentionPattern = /(?<![\p{L}\p{N}_$-])\$([\p{L}\p{N}-]+)(?![\p{L}\p{N}_-])|(?<![\p{L}\p{N}_.\/\\:$-])\/([\p{L}\p{N}-]+)(?![\p{L}\p{N}_.\/\\:-])/gu;
   const mentions = new Set([...question.matchAll(mentionPattern)].map(match => match[1] ?? match[2]));
   const loaded = await Promise.all(skills.filter(skill => mentions.has(skill.name)).map(async skill => {
     const source = await readWorkspaceFile(folder, uriFor(folder, skill.path));
     return `Workspace skill ${skill.name} (${skill.path}):\n\n${source}`;
   }));
-  return [
-    "Available workspace skills",
-    JSON.stringify(skills),
-    ...loaded,
-  ].join("\n\n");
+  return {
+    catalog: `Available workspace skills\n\n${JSON.stringify(skills)}`,
+    instructions: loaded.join("\n\n"),
+  };
 }

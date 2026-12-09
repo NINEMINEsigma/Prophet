@@ -43,19 +43,19 @@ function contextError(tokens: number, window: number) {
   return new Error(`This request is estimated at ${tokens.toLocaleString()} input tokens, beyond the selected model's ${window.toLocaleString()}-token context window after its reserve. Shorten the input or use a model with a larger context window.`);
 }
 
-export function requireContext(messages: readonly Message[], system: string, window: number | undefined, tools?: readonly ToolDefinition[]) {
+export function requireContext(messages: readonly Message[], system: string, window: number | undefined, tools?: readonly ToolDefinition[],
+  sessionContext: readonly ContextMessage[] = []) {
   if (window === undefined) return;
-  const overhead = promptTokens(system, tools);
-  const tokens = overhead.system + overhead.tools + conversationTokens(messages);
-  if (tokens > contextBudget(window)) throw contextError(tokens, window);
+  const { usage } = contextPlan(sessionContext, [], messages, system, window, tools);
+  if (usage.overBudget) throw contextError(usage.system + usage.tools + usage.conversation, window);
 }
 
 function contextPlan(
-  history: readonly Message[], current: readonly Message[], system: string, window: number | undefined,
-  tools?: readonly ToolDefinition[],
+  sessionContext: readonly ContextMessage[], history: readonly Message[], current: readonly Message[], system: string,
+  window: number | undefined, tools?: readonly ToolDefinition[],
 ): { first: number; usage: ContextUsage } {
   const overhead = promptTokens(system, tools);
-  let conversation = conversationTokens(current);
+  let conversation = conversationTokens(sessionContext) + conversationTokens(current);
   if (window === undefined) {
     return { first: 0, usage: { ...overhead, conversation: conversation + conversationTokens(history), omittedTurns: 0, overBudget: false } };
   }
@@ -78,19 +78,20 @@ function contextPlan(
 
 export function previewContext(
   history: readonly Message[], prompt: Message | readonly Message[], system: string, window: number | undefined, tools?: readonly ToolDefinition[],
-  continuation: readonly Message[] = [],
+  continuation: readonly Message[] = [], sessionContext: readonly ContextMessage[] = [],
 ): ContextUsage {
   const input = "role" in prompt ? [prompt] : prompt;
-  return contextPlan(history, [...input, ...continuation], system, window, tools).usage;
+  return contextPlan(sessionContext, history, [...input, ...continuation], system, window, tools).usage;
 }
 
 export function conversationContext(
   history: readonly Message[], prompt: Message | readonly Message[], system: string, window: number | undefined,
-  continuation: readonly Message[] = [], tools?: readonly ToolDefinition[],
+  continuation: readonly Message[] = [], tools?: readonly ToolDefinition[], sessionContext: readonly ContextMessage[] = [],
 ) {
   const input = "role" in prompt ? [prompt] : prompt;
   const current = [...input, ...continuation];
-  const { first, usage } = contextPlan(history, current, system, window, tools);
+  const { first, usage } = contextPlan(sessionContext, history, current, system, window, tools);
   if (window !== undefined && usage.overBudget) throw contextError(usage.system + usage.tools + usage.conversation, window);
-  return { messages: [...history.slice(first), ...current], omittedTurns: usage.omittedTurns, usage };
+  return { messages: [...sessionContext, ...history.slice(first), ...current], historyMessages: history.length - first,
+    omittedTurns: usage.omittedTurns, usage };
 }

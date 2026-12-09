@@ -8,7 +8,7 @@ export type Replay =
 
 export type ContextMessage = {
   readonly role: "context";
-  readonly source: "reference" | "command" | "ide" | "memory" | "skills" | "subagents" | "summary" | "transcript" | "background";
+  readonly source: "reference" | "command" | "ide" | "memory" | "skills" | "skill_catalog" | "subagents" | "summary" | "transcript" | "background" | "lifecycle";
   readonly content: string;
 };
 

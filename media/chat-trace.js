@@ -3,11 +3,47 @@
 
   window.createProphetChatTrace = (get, t, send) => {
     const panel = get("trace-scroller");
-    const list = get("trace-turns");
+    const list = get("trace-steps");
+    const stats = get("trace-stats");
+    const status = get("trace-status");
+    const retry = get("trace-retry");
+    const earlier = get("trace-earlier");
     const entries = new Map();
+    const retiredKeys = new Set();
+    const rows = new Map();
+    const pendingCalls = new Map();
     const numbers = new Intl.NumberFormat();
     let state;
-    let openedLatest;
+    let selected;
+    let rendered;
+    let frame;
+
+    const detail = element("section", "trace-detail");
+    detail.id = "trace-detail";
+    detail.hidden = true;
+    const heading = element("h3", "trace-detail-title", t("chat.trace.detail"));
+    heading.id = "trace-detail-heading";
+    heading.tabIndex = -1;
+    detail.setAttribute("aria-labelledby", heading.id);
+    const detailBody = element("div", "trace-content");
+    const header = element("header", "trace-detail-header");
+    const navigation = element("div", "trace-detail-actions");
+    const previous = button("icon", "↑", t("chat.trace.previous"));
+    const next = button("icon", "↓", t("chat.trace.next"));
+    const close = button("icon", "×", t("chat.trace.closeDetail"));
+    for (const control of [previous, next, close]) control.title = control.getAttribute("aria-label");
+    navigation.append(previous, next, close);
+    header.append(heading, navigation);
+    detail.append(header, detailBody);
+    list.after(detail);
+    list.setAttribute("aria-label", t("chat.trace.steps"));
+    const counts = {};
+    for (const kind of ["steps", "requests", "tools"]) {
+      const stat = element("span", "trace-stat");
+      counts[kind] = element("strong");
+      stat.append(counts[kind], element("span", "", t(`chat.trace.count.${kind}`)));
+      stats.append(stat);
+    }
 
     function element(tag, className, text) {
       const node = document.createElement(tag);
@@ -23,103 +59,81 @@
       return node;
     }
 
-    function createTurn(id) {
-      const node = element("details", "trace-turn");
-      const title = element("span", "trace-title");
-      const note = element("span", "trace-meta");
-      const body = element("div", "trace-turn-body");
-      const summary = element("summary");
-      const summaryText = element("span", "trace-turn-summary");
-      summaryText.append(title, note);
-      summary.append(summaryText);
-      node.append(summary, body);
-
-      const stats = element("div", "trace-stats");
-      const steps = element("ol", "trace-steps");
-      steps.setAttribute("aria-label", t("chat.trace.steps"));
-      const detail = element("section", "trace-detail");
-      detail.id = `trace-detail-${id}`;
-      detail.hidden = true;
-      detail.setAttribute("aria-label", t("chat.trace.detail"));
-      const heading = element("h3", "trace-detail-title", t("chat.trace.detail"));
-      heading.tabIndex = -1;
-      const detailBody = element("div", "trace-content");
-      const header = element("header", "trace-detail-header");
-      const navigation = element("div", "trace-detail-actions");
-      const previous = button("icon", "↑", t("chat.trace.previous"));
-      const next = button("icon", "↓", t("chat.trace.next"));
-      const close = button("icon", "×", t("chat.trace.closeDetail"));
-      for (const control of [previous, next, close]) control.title = control.getAttribute("aria-label");
-      navigation.append(previous, next, close);
-      header.append(heading, navigation);
-      detail.append(header, detailBody);
-
-      const status = element("p", "trace-note trace-turn-note", t("chat.trace.loadingTurn"));
-      status.setAttribute("role", "status");
-      stats.hidden = steps.hidden = true;
-      body.append(status, stats, steps, detail);
-      const entry = { id, node, title, note, statusNote: status, stats, steps, detail,
-        heading, detailBody, previous, next, rows: new Map(), items: [] };
-      node.addEventListener("toggle", () => {
-        if (node.open && (!entry.loaded || entry.status === "running")) refresh(entry);
-      });
-      previous.addEventListener("click", () => navigateDetail(entry, -1));
-      next.addEventListener("click", () => navigateDetail(entry, 1));
-      close.addEventListener("click", () => closeDetail(entry));
-      detail.addEventListener("keydown", event => {
-        if (event.key === "Escape") {
-          event.stopPropagation();
-          closeDetail(entry);
-        }
-      });
-      steps.addEventListener("keydown", event => navigateSteps(entry, event));
-      return entry;
+    function setText(node, text) {
+      if (node.textContent !== text) node.textContent = text;
     }
 
-    function place(parent, node, index) {
-      const next = parent.children[index];
-      if (next !== node) parent.insertBefore(node, next ?? null);
+    function schedule() {
+      if (frame === undefined && !panel.hidden && state) frame = requestAnimationFrame(render);
     }
 
-    function refresh(entry) {
-      if (panel.hidden || !entry?.node.open) return;
-      if (entry.pending) {
-        entry.dirty = true;
-        return;
+    // Anchor to a row, not to the total height: older records may arrive out of
+    // order, while unrelated output is also growing below the viewport.
+    function readerAnchor() {
+      const bounds = panel.getBoundingClientRect();
+      const nodes = list.children;
+      let low = 0;
+      let high = nodes.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (nodes[mid].getBoundingClientRect().bottom <= bounds.top) low = mid + 1;
+        else high = mid;
       }
-      entry.pending = true;
-      send("trace-turn", { id: entry.id });
+      const node = nodes[low];
+      const top = node?.getBoundingClientRect().top;
+      if (node && top < bounds.bottom) return { node, top };
     }
 
-    function renderTurns() {
-      if (!state || panel.hidden) return;
-      const turns = [...state.turns].reverse();
-      const ids = new Set(turns.map(turn => turn.id));
-      for (const [id, entry] of entries) {
-        if (ids.has(id)) continue;
-        entry.node.remove();
-        entries.delete(id);
+    function render() {
+      frame = undefined;
+      if (panel.hidden || !state) return;
+      const anchor = readerAnchor();
+      for (const key of retiredKeys) removeRow(key);
+      retiredKeys.clear();
+      let loading = false;
+      let failed = false;
+      for (const { id } of state.turns) {
+        const entry = entries.get(id);
+        if (entry.needRecord && !entry.pending) {
+          entry.pending = entry.status;
+          entry.needRecord = false;
+          send("trace-turn", { id });
+        }
+        loading ||= !entry.record && Boolean(entry.pending);
+        failed ||= entry.failed;
       }
-      get("trace-empty").hidden = turns.length > 0;
-      get("trace-earlier").hidden = !state.hasEarlier;
-      get("trace-earlier").disabled = state.busy;
-      turns.forEach((turn, index) => {
-        let entry = entries.get(turn.id);
-        if (!entry) {
-          entry = createTurn(turn.id);
-          entries.set(turn.id, entry);
+
+      // Each cached turn owns a contiguous range of siblings, not a DOM group.
+      // Work back from the next range so prepending never reparents later rows.
+      let before = null;
+      let requests = 0;
+      let tools = 0;
+      for (let i = state.turns.length - 1; i >= 0; i--) {
+        const entry = entries.get(state.turns[i].id);
+        if (entry.redraw && entry.record) {
+          reconcile(entry, before);
+          entry.redraw = false;
         }
-        entry.title.textContent = preview(turn.question) || t("chat.trace.attachments");
-        const status = turn.status === "running" && turn.id !== state.activeTurn ? "interrupted" : turn.status;
-        entry.note.textContent = [turn.modelLabel, status !== "complete" && t(`chat.trace.status.${status}`)].filter(Boolean).join(" · ");
-        place(list, entry.node, index);
-        if (index === 0 && openedLatest !== turn.id) {
-          openedLatest = turn.id;
-          entry.node.open = true;
-        }
-        if (!entry.loaded || entry.status !== status) refresh(entry);
-        entry.status = status;
-      });
+        if (entry.items.length) before = rows.get(entry.items[0].key).node;
+        requests += entry.requests;
+        tools += entry.tools;
+      }
+      for (const [kind, count] of Object.entries({ steps: rows.size, requests, tools })) {
+        setText(counts[kind], numbers.format(count));
+      }
+      stats.hidden = list.hidden = !rows.size;
+      earlier.hidden = !state.hasEarlier;
+      earlier.disabled = state.busy;
+      get("trace-empty").hidden = Boolean(state.turns.length);
+      retry.hidden = !failed;
+      const note = failed ? t("chat.trace.unavailable") : loading ? t("chat.trace.loadingTurn") : "";
+      setText(status, note);
+      status.hidden = !note;
+      renderDetail();
+      if (anchor?.node.parentElement === list) {
+        const delta = anchor.node.getBoundingClientRect().top - anchor.top;
+        if (delta) panel.scrollTop += delta;
+      }
     }
 
     function preview(text) {
@@ -131,100 +145,90 @@
       try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
     }
 
-    function section(parent, title, content, isTruncated, raw = false) {
+    function section(parent, title, content, isTruncated, raw = false, formatJson = false) {
       if (content === undefined) return;
       if (title) {
         const heading = element("h4", "trace-label", title);
         if (isTruncated) heading.append(element("span", "trace-meta", t("settings.calls.captureLimit")));
         parent.append(heading);
       }
-      const block = element("pre", raw ? "code trace-raw" : "code", content);
+      const block = element("pre", raw ? "code trace-raw" : "code", formatJson ? pretty(content) : content);
       if (raw) block.tabIndex = 0;
       if (title) block.setAttribute("aria-label", title);
       parent.append(block);
     }
 
-    function renderDetail(entry) {
-      const row = entry.rows.get(entry.selected);
-      entry.detail.hidden = !row;
-      if (!row) {
-        entry.rendered = undefined;
-        entry.detailBody.replaceChildren();
-        return;
-      }
-      if (entry.detail.parentElement !== row.node) row.node.append(entry.detail);
-      const index = entry.items.indexOf(row.item);
-      entry.previous.disabled = index <= 0;
-      entry.next.disabled = index === entry.items.length - 1;
-      const signature = JSON.stringify(row.item);
-      if (entry.rendered?.signature === signature && entry.rendered.payload === row.payload) return;
-      entry.rendered = { signature, payload: row.payload };
+    function sameDetail(a, b) {
+      return a === b || (a.key === b.key && a.description === b.description
+        && a.call?.id === b.call?.id && a.call?.detailed === b.call?.detailed
+        && a.sections?.length === b.sections?.length
+        && (a.sections ?? []).every((part, i) => part.length === b.sections[i].length
+          && part.every((value, j) => value === b.sections[i][j])));
+    }
+
+    function renderDetail() {
+      const row = selected;
+      if (!row) return;
+      previous.disabled = !row.node.previousElementSibling;
+      next.disabled = !row.node.nextElementSibling;
       const { description, sections, call } = row.item;
-      const body = entry.detailBody;
-      body.replaceChildren();
-      if (description) body.append(element("p", "trace-note", description));
-      for (const item of sections ?? []) section(body, ...item);
+      if (call?.detailed && !row.payload && !pendingCalls.has(call.id)) {
+        pendingCalls.set(call.id, row);
+        send("trace-call", { id: call.id });
+      }
+      if (rendered && rendered.payload === row.payload && sameDetail(rendered.item, row.item)) return;
+      rendered = { item: row.item, payload: row.payload };
+      detailBody.replaceChildren();
+      if (description) detailBody.append(element("p", "trace-note", description));
+      for (const part of sections ?? []) section(detailBody, ...part);
       if (!call) return;
       if (!call.detailed) {
-        body.append(element("p", "trace-note", t("settings.calls.needDetailed")));
+        detailBody.append(element("p", "trace-note", t("settings.calls.needDetailed")));
       } else if (!row.payload) {
-        body.append(element("p", "trace-note", t("chat.trace.loading")));
-        if (!row.loading) {
-          row.loading = true;
-          send("trace-call", { id: call.id });
-        }
+        detailBody.append(element("p", "trace-note", t("chat.trace.loading")));
       } else {
         const payload = row.payload;
         if (payload.request === undefined && payload.response === undefined) {
-          body.append(element("p", "trace-note", t("settings.calls.noContent")));
+          detailBody.append(element("p", "trace-note", t("settings.calls.noContent")));
         }
-        section(body, t("settings.calls.body"), pretty(payload.request), payload.requestTruncated, true);
-        section(body, t("settings.calls.tab.response"), payload.response, payload.responseTruncated, true);
+        section(detailBody, t("settings.calls.body"), payload.request, payload.requestTruncated, true, true);
+        section(detailBody, t("settings.calls.tab.response"), payload.response, payload.responseTruncated, true);
       }
     }
 
-    function updateSelection(entry) {
-      for (const [key, row] of entry.rows) {
-        const open = entry.selected === key;
-        row.button.setAttribute("aria-expanded", String(open));
-        if (open) row.button.setAttribute("aria-controls", entry.detail.id);
-        else row.button.removeAttribute("aria-controls");
+    function selectStep(row) {
+      if (selected) {
+        selected.button.setAttribute("aria-expanded", "false");
+        selected.button.removeAttribute("aria-controls");
+      }
+      selected = row;
+      detail.hidden = !row;
+      rendered = undefined;
+      if (row) {
+        row.button.setAttribute("aria-expanded", "true");
+        row.button.setAttribute("aria-controls", detail.id);
+        row.node.append(detail);
+        renderDetail();
+      } else {
+        list.after(detail);
+        detailBody.replaceChildren();
       }
     }
 
-    function selectStep(entry, key) {
-      entry.selected = key;
-      renderDetail(entry);
-      updateSelection(entry);
-    }
-
-    function closeDetail(entry) {
-      const row = entry.rows.get(entry.selected);
-      entry.selected = undefined;
-      renderDetail(entry);
-      updateSelection(entry);
+    function closeDetail() {
+      const row = selected;
+      selectStep(undefined);
       row?.button.focus();
     }
 
-    function navigateDetail(entry, offset) {
-      const index = entry.items.findIndex(item => item.key === entry.selected);
-      const item = entry.items[index + offset];
-      if (!item) return;
-      selectStep(entry, item.key);
-      entry.heading.focus();
+    function navigateDetail(node) {
+      const row = rows.get(node?.firstElementChild.dataset.key);
+      if (!row) return;
+      selectStep(row);
+      heading.focus();
     }
 
-    function navigateSteps(entry, event) {
-      if (!event.target.matches(".trace-row")) return;
-      const current = entry.items.findIndex(item => item.key === event.target.dataset.key);
-      const indexes = { ArrowUp: current - 1, ArrowDown: current + 1, Home: 0, End: entry.items.length - 1 };
-      if (!Object.hasOwn(indexes, event.key)) return;
-      event.preventDefault();
-      const item = entry.items[indexes[event.key]];
-      if (item) entry.rows.get(item.key).button.focus();
-    }
-
-    function createRow(entry, key) {
+    function createRow(key) {
       const node = element("li", "trace-step");
       const rowButton = button("trace-row", "", "");
       rowButton.dataset.key = key;
@@ -239,65 +243,64 @@
       caption.append(category, title, flag);
       content.append(caption, meta);
       rowButton.append(glyph, content);
-      rowButton.addEventListener("click", () => {
-        if (entry.selected === key) closeDetail(entry);
-        else {
-          selectStep(entry, key);
-          entry.heading.scrollIntoView({ block: "nearest" });
-        }
-      });
+      rowButton.setAttribute("aria-expanded", "false");
       node.append(rowButton);
       return { node, button: rowButton, category, title, meta, flag };
     }
 
-    function renderOverview(entry, items) {
-      entry.items = items;
-      entry.stats.hidden = entry.steps.hidden = items.length === 0;
-      const keys = new Set(items.map(item => item.key));
-      for (const [key, row] of entry.rows) {
-        if (keys.has(key)) continue;
-        row.node.remove();
-        entry.rows.delete(key);
-      }
-      if (!keys.has(entry.selected)) entry.selected = undefined;
-      items.forEach((item, index) => {
-        let row = entry.rows.get(item.key);
-        if (!row) {
-          row = createRow(entry, item.key);
-          entry.rows.set(item.key, row);
-        }
-        row.item = item;
-        const category = ["text", "reasoning", "notice"].includes(item.kind) ? "output" : item.kind;
-        const flag = item.flags?.join(" · ") ?? "";
-        row.category.textContent = t(`chat.trace.category.${category}`);
-        row.title.textContent = item.title;
-        row.meta.textContent = item.meta ?? "";
-        row.meta.hidden = !item.meta;
-        row.flag.textContent = flag;
-        row.flag.hidden = !flag;
-        row.node.dataset.category = category;
-        row.node.dataset.status = item.status ?? "";
-        row.node.toggleAttribute("data-unplaced", Boolean(item.unplaced));
-        row.button.toggleAttribute("data-context", Boolean(flag) && !item.unplaced);
-        const label = [row.category.textContent, item.title, item.meta, flag].filter(Boolean).join(" · ");
-        row.button.title = label;
-        row.button.setAttribute("aria-label", label);
-        place(entry.steps, row.node, index);
-      });
-      const counts = {
-        steps: items.length, requests: items.filter(item => item.kind === "request").length,
-        tools: items.filter(item => item.kind === "tool").length,
-      };
-      entry.stats.replaceChildren(...Object.entries(counts).map(([kind, count]) => {
-        const stat = element("span", "trace-stat");
-        stat.append(element("strong", "", numbers.format(count)), element("span", "", t(`chat.trace.count.${kind}`)));
-        return stat;
-      }));
-      renderDetail(entry);
-      updateSelection(entry);
+    function removeRow(key) {
+      const row = rows.get(key);
+      if (row === selected) selectStep(undefined);
+      row.node.remove();
+      rows.delete(key);
     }
 
-    function requestItem(request, call, running) {
+    function updateRow(row, item) {
+      const prior = row.item;
+      if (prior?.call?.id !== item.call?.id) row.payload = undefined;
+      row.item = item;
+      const flag = item.flags?.join(" · ") ?? "";
+      if (prior && prior.kind === item.kind && prior.title === item.title && prior.meta === item.meta
+        && prior.status === item.status && prior.unplaced === item.unplaced && row.flag.textContent === flag) return;
+      const category = ["text", "reasoning", "notice"].includes(item.kind) ? "output" : item.kind;
+      setText(row.category, t(`chat.trace.category.${category}`));
+      setText(row.title, item.title);
+      setText(row.meta, item.meta ?? "");
+      row.meta.hidden = !item.meta;
+      setText(row.flag, flag);
+      row.flag.hidden = !flag;
+      row.node.dataset.category = category;
+      row.node.dataset.status = item.status ?? "";
+      row.node.toggleAttribute("data-unplaced", Boolean(item.unplaced));
+      row.button.toggleAttribute("data-context", Boolean(flag) && !item.unplaced);
+      const label = [row.category.textContent, item.title, item.meta, flag].filter(Boolean).join(" · ");
+      row.button.title = label;
+      row.button.setAttribute("aria-label", label);
+    }
+
+    function reconcile(entry, before) {
+      const items = turnItems(entry);
+      for (const item of items) item.key = `${entry.id}:${item.key}`;
+      const keys = new Set(items.map(item => item.key));
+      for (const item of entry.items) if (!keys.has(item.key)) removeRow(item.key);
+      entry.items = items;
+      entry.requests = entry.tools = 0;
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i];
+        let row = rows.get(item.key);
+        if (!row) {
+          row = createRow(item.key);
+          rows.set(item.key, row);
+        }
+        updateRow(row, item);
+        if (!row.node.parentElement || row.node.nextElementSibling !== before) list.insertBefore(row.node, before);
+        before = row.node;
+        if (item.kind === "request") entry.requests++;
+        if (item.kind === "tool") entry.tools++;
+      }
+    }
+
+    function requestItem(request, call, running, reusedInput = false) {
       const round = request?.round ?? call.round;
       const label = t(request?.purpose === "summary" ? "chat.trace.summaryRequest" : "chat.trace.request", { round });
       const status = call?.status ?? (running ? "running" : "interrupted");
@@ -321,43 +324,60 @@
           system: numbers.format(context.system), tools: numbers.format(context.tools), messages: numbers.format(context.conversation),
         }));
       }
+      if (reusedInput) descriptions.push(t("chat.trace.reusedInput"));
       const sections = call?.error ? [[t("settings.calls.field.error"), call.error]] : [];
       return { key: `call-${round}`, kind: "request", title: label, meta, status, call, flags, description: descriptions.join("\n"), sections };
     }
 
-    function inputItem(key, kind, title, content, description) {
+    function inputItem(key, kind, title, content, description, change) {
       return {
         key, kind, title, meta: [description, preview(content)].filter(Boolean).join(" · "),
-        description, sections: content ? [[undefined, content]] : [],
+        flags: change ? [t(`chat.trace.flag.${change}`)] : undefined,
+        description: change === "removed" ? t("chat.trace.inputRemoved") : description,
+        sections: content ? [[undefined, content]] : [],
       };
     }
 
     function addContexts(items, prefix, injections, description) {
-      injections?.forEach(({ source, content }, index) => {
-        items.push(inputItem(`${prefix}-context-${index}`, "context", t(`chat.trace.source.${source}`), content, description));
-      });
+      const counts = new Map();
+      for (const { source, content, change } of injections ?? []) {
+        const index = counts.get(source) ?? 0;
+        counts.set(source, index + 1);
+        items.push(inputItem(`${prefix}-context-${source}-${index}`, "context", t(`chat.trace.source.${source}`), content, description, change));
+      }
     }
 
-    function renderRecord(entry, record) {
-      entry.loaded = true;
-      if (!record) {
-        renderOverview(entry, []);
-        entry.statusNote.hidden = false;
-        entry.statusNote.textContent = t("chat.trace.unavailable");
-        return;
-      }
-      const items = [];
-      const timeline = record.timeline ?? [
-        ...record.activity.map((_, index) => ({ kind: "tool", index })),
+    // Text messages can be newer than the last checkpoint; a trace-turn reply
+    // can also be newer than the last streamed chunk. The live timeline only appends.
+    function latestTimeline(saved, live) {
+      if (!live) return saved;
+      if (!saved || saved.length < live.length) return live;
+      if (saved.length > live.length) return saved;
+      return (saved.at(-1)?.text?.length ?? 0) > (live.at(-1)?.text?.length ?? 0) ? saved : live;
+    }
+
+    function turnItems(entry) {
+      const record = entry.record;
+      const running = record.status === "running" && entry.status === "running";
+      const recordedTimeline = latestTimeline(record.timeline, running && entry.liveTimeline);
+      const activity = running && entry.liveActivity?.length >= record.activity.length ? entry.liveActivity : record.activity;
+      const timeline = recordedTimeline ?? [
+        ...activity.map((_, index) => ({ kind: "tool", index })),
         ...(record.answer ? [{ kind: "text", text: record.answer }] : []),
       ];
       const calls = new Map(record.calls.map(call => [call.round, call]));
-      const running = record.status === "running" && state.activeTurn === entry.id;
-      if (record.inputSystem) {
-        items.push(inputItem("system", "system", t("chat.trace.source.system"), record.inputSystem));
-      }
+      const items = (record.changes ?? []).map(({ source, content, kind }) => ({
+        key: `assembly-${source}`, kind: source === "system" ? "system" : "context",
+        title: t(`chat.trace.source.${source}`), flags: [t(`chat.trace.session.${kind}`)],
+        description: t("chat.trace.session.snapshots"),
+        sections: content == null ? [] : [[t("chat.trace.session.content"), content, false, true]],
+      }));
       const imageNote = record.imageCount ? t("chat.trace.images", { count: record.imageCount }) : undefined;
-      items.push(inputItem("user", "user", t("chat.trace.source.user"), record.question, imageNote));
+      const user = inputItem("user", "user", t("chat.trace.source.user"), record.question, imageNote);
+      user.status = entry.status;
+      user.meta = [t("chat.trace.session.turn", { sequence: record.sequence }), entry.model,
+        entry.status !== "complete" && t(`chat.trace.status.${entry.status}`), user.meta].filter(Boolean).join(" · ");
+      items.push(user);
       addContexts(items, "turn", record.inputContext);
       if (record.inputContext === undefined && record.input !== undefined && record.input !== record.question) {
         items.push(inputItem("legacy-input", "context", t("chat.trace.source.legacy"), record.input, t("chat.trace.legacyInput")));
@@ -375,24 +395,25 @@
             items.push(inputItem(`${prefix}-user`, "user", t("chat.trace.source.subagentTask"), request.inputUser, request.subagent));
           }
           addContexts(items, prefix, request.injected, request.subagent);
-          items.push(requestItem(request, calls.get(request.round), running));
+          items.push(requestItem(request, calls.get(request.round), running,
+            record.reusedInput && request.purpose === "reply" && !request.subagent));
           calls.delete(request.round);
         }
         const part = timeline[index];
         if (!part) continue;
         if (part.kind === "tool") {
-          const tool = record.activity[part.index];
+          const tool = activity[part.index];
           if (!tool) continue;
           const status = tool.status !== "running" || running ? tool.status : "interrupted";
           items.push({ key: `tool-${part.index}`, kind: "tool", title: tool.name, status,
             meta: [t(`chat.tool.status.${status}`), preview(tool.title)].filter(Boolean).join(" · "),
             sections: [
-              [t("chat.tool.request"), tool.request && pretty(tool.request.arguments)],
+              [t("chat.tool.request"), tool.request?.arguments, false, false, true],
               [t("chat.tool.output"), tool.output],
             ] });
         } else {
           const title = t(part.kind === "reasoning" ? "chat.reasoning" : "chat.trace.assistant");
-          const unplaced = !record.timeline && record.activity.length > 0;
+          const unplaced = !recordedTimeline && activity.length > 0;
           items.push({ key: `part-${index}`, kind: part.kind, title, meta: preview(part.text),
             unplaced, flags: unplaced ? [t("chat.trace.flag.unplaced")] : undefined, sections: [[undefined, part.text]] });
         }
@@ -408,9 +429,7 @@
         key: "notice", kind: "notice", title: t("chat.trace.notice"), meta: preview(record.error),
         status: record.status, sections: [[undefined, record.error]],
       });
-      if (!items.length) entry.statusNote.textContent = t("chat.trace.noSteps");
-      entry.statusNote.hidden = items.length > 0;
-      renderOverview(entry, items);
+      return items;
     }
 
     function changeView(visible) {
@@ -419,57 +438,126 @@
       get("trace-settings").hidden = !visible;
       get("view-chat").setAttribute("aria-pressed", String(!visible));
       get("view-trace").setAttribute("aria-pressed", String(visible));
-      renderTurns();
-      if (visible) for (const entry of entries.values()) {
-        if (entry.status === "running") refresh(entry);
-      }
+      schedule();
     }
 
+    function update(incoming) {
+      if (state?.conversation !== incoming.conversation) {
+        if (selected) selectStep(undefined);
+        entries.clear();
+        retiredKeys.clear();
+        pendingCalls.clear();
+        rows.clear();
+        list.replaceChildren();
+        panel.scrollTop = 0;
+      }
+      state = incoming;
+      const ids = new Set();
+      for (const turn of state.turns) {
+        ids.add(turn.id);
+        let entry = entries.get(turn.id);
+        if (!entry) {
+          entry = { id: turn.id, items: [], requests: 0, tools: 0 };
+          entries.set(turn.id, entry);
+        }
+        const status = turn.status === "running" && turn.id !== state.activeTurn ? "interrupted" : turn.status;
+        if (entry.status !== status) {
+          entry.status = status;
+          entry.needRecord = true;
+          entry.liveActivity = entry.liveTimeline = undefined;
+        }
+        entry.model = turn.modelLabel;
+      }
+      for (const [id, entry] of entries) {
+        if (!ids.has(id)) {
+          entries.delete(id);
+          for (const item of entry.items) retiredKeys.add(item.key);
+        }
+      }
+      schedule();
+    }
+
+    function receive(data) {
+      if (!state || (data.conversation !== undefined && data.conversation !== state.conversation)) return;
+      if (data.type === "activity" || data.type === "text") {
+        // These messages may omit the conversation; only the active persistent ID is valid.
+        const entry = entries.get(data.turn);
+        if (entry?.status !== "running" || data.turn !== state.activeTurn) return;
+        if (data.timeline) entry.liveTimeline = data.timeline;
+        if (data.activity) entry.liveActivity = data.activity;
+        entry.redraw = true;
+        if (data.type === "activity" || !data.timeline) entry.needRecord = true;
+        schedule();
+        return;
+      }
+      if (data.conversation !== state.conversation) return;
+      if (data.type === "trace-update") {
+        const entry = entries.get(data.turn);
+        if (!entry) return;
+        entry.needRecord = true;
+      } else if (data.type === "trace-turn") {
+        const entry = entries.get(data.id);
+        if (!entry?.pending) return;
+        // A terminal state may have arrived while the running checkpoint was in flight.
+        if (entry.pending === entry.status) {
+          entry.failed = !data.record;
+          if (data.record) {
+            entry.record = data.record;
+            entry.redraw = true;
+          }
+        }
+        entry.pending = undefined;
+      } else if (data.type === "trace-call") {
+        const row = pendingCalls.get(data.id);
+        if (!row) return;
+        pendingCalls.delete(data.id);
+        if (rows.get(row.item.key) === row && row.item.call?.id === data.id) row.payload = data.record?.payload ?? {};
+      } else return;
+      schedule();
+    }
+
+    list.addEventListener("click", event => {
+      const control = event.target.closest(".trace-row");
+      const row = rows.get(control?.dataset.key);
+      if (!row) return;
+      if (row === selected) closeDetail();
+      else {
+        selectStep(row);
+        heading.scrollIntoView({ block: "nearest" });
+      }
+    });
+    list.addEventListener("keydown", event => {
+      if (!event.target.matches(".trace-row")) return;
+      const node = event.target.parentElement;
+      const targets = { ArrowUp: node.previousElementSibling, ArrowDown: node.nextElementSibling,
+        Home: list.firstElementChild, End: list.lastElementChild };
+      if (!Object.hasOwn(targets, event.key)) return;
+      event.preventDefault();
+      targets[event.key]?.firstElementChild.focus();
+    });
+    previous.addEventListener("click", () => navigateDetail(selected?.node.previousElementSibling));
+    next.addEventListener("click", () => navigateDetail(selected?.node.nextElementSibling));
+    close.addEventListener("click", closeDetail);
+    detail.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        closeDetail();
+      }
+    });
+    retry.addEventListener("click", () => {
+      panel.focus({ preventScroll: true });
+      for (const entry of entries.values()) {
+        if (!entry.failed) continue;
+        entry.failed = false;
+        entry.needRecord = true;
+      }
+      schedule();
+    });
     get("view-chat").addEventListener("click", () => changeView(false));
     get("view-trace").addEventListener("click", () => changeView(true));
-    get("trace-earlier").addEventListener("click", () => send("earlier"));
+    earlier.addEventListener("click", () => send("earlier"));
     get("trace-settings").addEventListener("click", () => send("trace-settings"));
 
-    return {
-      get visible() { return !panel.hidden; },
-      update(next) {
-        if (state?.conversation !== next.conversation) {
-          entries.clear();
-          openedLatest = undefined;
-          list.replaceChildren();
-          panel.scrollTop = 0;
-        }
-        state = next;
-        renderTurns();
-      },
-      receive(data) {
-        if (data.type === "activity") {
-          refresh(entries.get(data.turn));
-          return;
-        }
-        if (!state || data.conversation !== state.conversation) return;
-        if (data.type === "trace-update") refresh(entries.get(data.turn));
-        if (data.type === "trace-turn") {
-          const entry = entries.get(data.id);
-          if (!entry) return;
-          entry.pending = false;
-          renderRecord(entry, data.record);
-          if (entry.dirty) {
-            entry.dirty = false;
-            refresh(entry);
-          }
-        }
-        if (data.type === "trace-call") {
-          for (const entry of entries.values()) {
-            const row = [...entry.rows.values()].find(item => item.item.call?.id === data.id);
-            if (!row) continue;
-            row.loading = false;
-            row.payload = data.record?.payload ?? {};
-            renderDetail(entry);
-            break;
-          }
-        }
-      },
-    };
+    return { get visible() { return !panel.hidden; }, update, receive };
   };
 })();

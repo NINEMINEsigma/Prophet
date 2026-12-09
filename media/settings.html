@@ -152,6 +152,32 @@
             </div>
           </div>
         </div>
+        <div class="settings-group">
+          <h2 data-i18n="settings.subagents.title">子代理</h2>
+          <div class="settings-card">
+            <form class="setting-row">
+              <label for="subagent-limit" data-tooltip="subagent-limit-hint"><strong data-i18n="settings.subagents.limit">子代理最大并发数</strong></label>
+              <span id="subagent-limit-hint" data-i18n="settings.subagents.limit.hint" hidden></span>
+              <div class="setting-actions">
+                <input id="subagent-limit" type="number" min="0" max="9007199254740991" step="1" required aria-describedby="subagent-limit-hint" data-setting="agent.maxConcurrentSubagents">
+                <button type="submit" data-i18n="settings.save">保存</button>
+              </div>
+            </form>
+            <div class="setting-row">
+              <strong data-i18n="settings.subagents.models">角色模型</strong>
+              <div class="setting-actions">
+                <select id="subagent-folder" aria-label="工作区根目录" data-i18n-aria="settings.folder" hidden></select>
+                <button type="button" id="subagent-rescan" disabled data-i18n="settings.skills.rescan">重新扫描</button>
+              </div>
+            </div>
+          </div>
+          <p id="subagent-status" class="subagent-status" role="status"></p>
+          <div id="subagent-models" class="settings-card" hidden></div>
+          <div id="subagent-issues" class="settings-group" hidden>
+            <h3 data-i18n="settings.subagents.issues">角色注册提示</h3>
+            <ul id="subagent-issue-list" class="subagent-issue-list"></ul>
+          </div>
+        </div>
       </section>
       <section id="page-skills" class="settings-page" aria-labelledby="skills-title" hidden>
         <header class="settings-heading">

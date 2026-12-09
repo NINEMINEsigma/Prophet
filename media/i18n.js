@@ -418,6 +418,22 @@
     ["settings.agent.workspacePrompts", "工作区提示词", "Workspace prompts"],
     ["settings.agent.workspacePrompts.hint", "从当前工作区的 .prophet/ 重新加载 Agent 和工具提示词。", "Reload the Agent and tool prompts from .prophet/ in the current workspace."],
     ["settings.agent.refreshPrompts", "刷新提示词", "Refresh prompts"],
+    ["settings.subagents.title", "子代理", "Subagents"],
+    ["settings.subagents.limit", "子代理最大并发数", "Maximum concurrent subagents"],
+    ["settings.subagents.limit.hint", "默认 4。当前窗口的所有会话共享此上限，超出的任务排队。设为 0 表示不限。", "Default 4. All conversations in this window share the limit; excess tasks queue. Set to 0 for no limit."],
+    ["settings.subagents.models", "角色模型", "Role models"],
+    ["settings.subagents.modelFor", "{name} 的模型", "Model for {name}"],
+    ["settings.subagents.follow", "跟随会话模型", "Follow conversation model"],
+    ["settings.subagents.useProfile", "使用角色文件设置（{model}）", "Use role file setting ({model})"],
+    ["settings.subagents.defaultModel", "默认（跟随会话）", "Default (follow conversation)"],
+    ["settings.subagents.missingModel", "模型配置已删除（{model}）", "Model configuration removed ({model})"],
+    ["settings.subagents.scanning", "正在读取子代理角色…", "Reading subagent roles…"],
+    ["settings.subagents.none", "此工作区没有已注册的子代理。", "No subagents are registered in this workspace."],
+    ["settings.subagents.noFolder", "打开工作区文件夹后可配置角色模型。", "Open a workspace folder to configure role models."],
+    ["settings.subagents.untrusted", "信任当前工作区后可配置角色模型。", "Trust this workspace to configure role models."],
+    ["settings.subagents.unavailable", "该工作区或子代理已不可用。请重新扫描。", "This workspace or subagent is no longer available. Rescan and try again."],
+    ["settings.subagents.invalidModel", "该模型配置已不存在，请选择其他模型。", "That model configuration no longer exists. Choose another one."],
+    ["settings.subagents.issues", "角色注册提示", "Role registration issues"],
 
     // Settings: skills
     ["settings.skills.title", "Skills", "Skills"],
@@ -655,6 +671,7 @@
 
     // Settings: host-side messages
     ["settings.error.requestLimit", "请输入 0 或正整数作为每轮模型请求上限。", "Enter 0 or a positive integer for the model request limit."],
+    ["settings.error.subagentLimit", "请输入 0 或正整数作为子代理并发上限。", "Enter 0 or a positive integer for the subagent concurrency limit."],
     ["settings.error.boolean", "请选择开启或关闭。", "Choose on or off."],
     ["settings.error.timeout", "请输入 0 到 2,147,483 之间的整秒数。", "Enter a whole number of seconds between 0 and 2,147,483."],
     ["settings.error.dataDirectory", "请输入绝对路径。", "Enter an absolute path."],

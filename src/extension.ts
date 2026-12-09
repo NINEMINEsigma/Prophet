@@ -26,10 +26,11 @@ export async function activate(context: vscode.ExtensionContext) {
   const models = new ModelManager(store, context.secrets, () => {
     chat.refreshAll();
     settings.refresh();
+    settings.postSettings();
   });
-  const settings = new SettingsPanel(context.extensionUri, models, store, approval, () => chat.refreshAll());
-  const review = new ChangeReview(context.workspaceState, context.extensionUri);
   const prompts = new WorkspacePrompts();
+  const settings = new SettingsPanel(context.extensionUri, models, store, approval, () => chat.refreshAll(), context.workspaceState, prompts);
+  const review = new ChangeReview(context.workspaceState, context.extensionUri);
   const chat = new Chat(context, store, models, review, prompts, settings);
   const loadPrompts = async (folders: readonly vscode.WorkspaceFolder[] = vscode.workspace.workspaceFolders ?? []) => {
     if (vscode.workspace.isTrusted) await Promise.all(folders.map(folder => prompts.get(folder)));
@@ -66,6 +67,7 @@ export async function activate(context: vscode.ExtensionContext) {
     }),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("prophet")) settings.postSettings();
+      if (event.affectsConfiguration("prophet.agent.maxConcurrentSubagents")) chat.updateSubagentConcurrency();
       if (event.affectsConfiguration("prophet.inline.enabled")) settings.refresh();
       if (event.affectsConfiguration("prophet.ui.language")) {
         editor.refreshInlineStatus();
@@ -86,6 +88,7 @@ export async function activate(context: vscode.ExtensionContext) {
       if (!folder) throw new Error(t("ext.activate.folder"));
       await prompts.refresh(folder);
       chat.refreshAll();
+      settings.postSettings();
       void vscode.window.showInformationMessage(t("ext.activate.refreshed", { name: folder.name }));
     }),
     vscode.commands.registerCommand("prophet.attachExplorerResources", async (resource: vscode.Uri, selected?: vscode.Uri[]) => {

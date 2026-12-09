@@ -24,7 +24,7 @@ function definition(name: string, description: string, properties: Record<string
 export const workspaceToolDefinitions: readonly ToolDefinition[] = [
   definition("run_subagent", "Delegate a self-contained task to a registered subagent. Include all necessary context and use its returned findings.", {
     name: string, task: string, mode: { type: "string", enum: ["blocking", "background"],
-      description: "Use blocking (default) when the next step needs the result. Use background to receive a task ID immediately and continue independent work. Call wait_subagent when ready to use its result." },
+      description: "Use blocking (default) when the next step needs the result. Use background to receive a task ID immediately and continue independent work. Background tasks may queue if the concurrency limit is reached. Call wait_subagent when ready to use its result." },
   }, ["name", "task"]),
   definition("wait_subagent", "Collect the result of a background subagent in this turn, waiting if necessary.", { task_id: string }, ["task_id"]),
   definition("list_files", "Find paths in the workspace. Start with a directory or a file glob to orient yourself.", { directory: pathProperty, glob: flag }),
@@ -262,7 +262,7 @@ export class WorkspaceTools {
           text: `${agent}: ${error instanceof Error ? error.message : String(error)}`, error: true,
         }));
         this.background.set(id, pending);
-        return `Started ${agent} in the background. Task ID: ${id}. Continue independent work, then call wait_subagent with this ID.`;
+        return `Submitted ${agent} as a background task. Task ID: ${id}. It may be queued. Continue independent work, then call wait_subagent with this ID.`;
       }
       case "wait_subagent": {
         const id = required(args, "task_id");

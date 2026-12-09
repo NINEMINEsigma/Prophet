@@ -4,7 +4,10 @@ import { isAbsolute } from "node:path";
 import * as vscode from "vscode";
 import { activeFolder } from "./agent/prompt";
 import { defaultMaxModelRequestsPerTurn, isModelRequestLimit } from "./agent/run";
+import { defaultSubagentConcurrency, isSubagentConcurrency } from "./agent/subagent-queue";
+import { loadSubagents, subagentModelKey, type SubagentModelPreference } from "./agent/subagents";
 import { uriFor } from "./agent/tools";
+import type { WorkspacePrompts } from "./agent/workspace-prompts";
 import { discoverWorkspaceSkills } from "./agent/workspace-skills";
 import { updateProphetSetting } from "./configuration";
 import { language, t } from "./i18n";
@@ -36,7 +39,8 @@ export class SettingsPanel implements vscode.Disposable {
   private operation?: ModelOperation;
 
   constructor(private readonly extensionUri: vscode.Uri, private readonly models: ModelManager,
-    private readonly store: Store, readonly terminalApproval: TerminalApproval, private readonly refreshChat: () => void) {}
+    private readonly store: Store, readonly terminalApproval: TerminalApproval, private readonly refreshChat: () => void,
+    private readonly workspaceState: vscode.Memento, private readonly prompts: WorkspacePrompts) {}
 
   show(page: Page = "general", { add = false, turn }: { add?: boolean; turn?: string } = {}) {
     this.view = { page, turn };
@@ -125,6 +129,7 @@ export class SettingsPanel implements vscode.Disposable {
         "ui.language": config.get("ui.language", "auto"),
         "agent.autoApproveTerminal": this.terminalApproval.automatic,
         "agent.maxModelRequestsPerTurn": config.get("agent.maxModelRequestsPerTurn", defaultMaxModelRequestsPerTurn),
+        "agent.maxConcurrentSubagents": config.get("agent.maxConcurrentSubagents", defaultSubagentConcurrency),
         "inline.enabled": config.get("inline.enabled", false),
         "provider.requestTimeoutSeconds": config.get("provider.requestTimeoutSeconds", 3600),
         "provider.streamIdleTimeoutSeconds": config.get("provider.streamIdleTimeoutSeconds", 1800),
@@ -149,6 +154,9 @@ export class SettingsPanel implements vscode.Disposable {
         break;
       case "agent.maxModelRequestsPerTurn":
         if (!isModelRequestLimit(value)) throw new Error(t("settings.error.requestLimit"));
+        break;
+      case "agent.maxConcurrentSubagents":
+        if (!isSubagentConcurrency(value)) throw new Error(t("settings.error.subagentLimit"));
         break;
       case "provider.detailedLogging":
         if (typeof value !== "boolean") throw new Error(t("settings.error.boolean"));
@@ -232,6 +240,40 @@ export class SettingsPanel implements vscode.Disposable {
           const skill = catalog.skills.find(item => item.path === message.path);
           if (skill && vscode.workspace.isTrusted) await vscode.window.showTextDocument(uriFor(folder, skill.path));
         }
+        return;
+      }
+      case "settings-subagents":
+      case "settings-subagent-write": {
+        const folder = vscode.workspace.workspaceFolders?.find(item => item.uri.toString() === message.folder);
+        const trusted = vscode.workspace.isTrusted;
+        const folderId = folder?.uri.toString();
+        if (trusted && folder) await this.prompts.get(folder);
+        const { agents, issues } = trusted && folder ? await loadSubagents(folder) : { agents: [], issues: [] };
+        if (panel !== this.panel) return;
+        const models = this.models.list();
+        if (type === "settings-subagents") {
+          void panel.webview.postMessage({ type, request: message.request, trusted, folder: folderId, issues,
+            models: models.map(({ id, label }) => ({ id, label })),
+            agents: agents.map(({ name, description, model }) => ({ name, description, model,
+              preference: this.workspaceState.get<SubagentModelPreference>(subagentModelKey(folderId!, name)),
+            })),
+          });
+          return;
+        }
+        const role = agents.find(agent => agent.name === message.name);
+        const preference = message.preference;
+        let error: string | undefined;
+        try {
+          if (!folderId || !role || !vscode.workspace.isTrusted) throw new Error(t("settings.subagents.unavailable"));
+          if (preference !== null && preference !== undefined &&
+              (typeof preference !== "string" || !models.some(model => model.id === preference))) {
+            throw new Error(t("settings.subagents.invalidModel"));
+          }
+          await this.workspaceState.update(subagentModelKey(folderId, role.name), preference);
+        } catch (cause) {
+          error = cause instanceof Error ? cause.message : t("settings.error.save");
+        }
+        if (panel === this.panel) void panel.webview.postMessage({ type: "settings-subagent-result", request: message.request, error });
         return;
       }
       case "settings-calls": {

@@ -55,24 +55,38 @@ Prophet 的聊天侧栏、设置页和内联审阅提供简体中文和 English 
 - **调用详情**。在设置页打开 **调用记录**，运行 **Prophet: Show Model Calls** 也可跳到这里。点回复旁的 **Calls** 会筛选当前回复，选中一条记录后可查看状态、耗时、TTFB、TTFR、TTFT 和 Token 用量。一次 Agent 回复涉及多轮模型请求时，每轮都有独立记录。
 - **请求和响应内容**。在 Prophet 设置的 **调用记录** 页开启 **详细记录** 后，新调用的请求头、请求体与响应流会写入本地 SQLite。开关保存在同一个数据库中。详细内容可能包含提示词和工作区内容，记录会遮盖 URL 查询值、认证和自定义请求头的值。请求与响应内容分别最多捕获 1 MiB。
 
-### 工作区 Subagent
+### 内置与工作区 Subagent
 
-在受信任的工作区中，每个 `.prophet/subagents/*.md` 文件注册一个角色。主 Agent 根据 `description` 选择角色，也可以在聊天中直接指定“请调用 reviewer 审查当前改动”。例如，创建 `.prophet/subagents/reviewer.md`：
+安装 Prophet 后，打开或重载受信任且可写的工作区，扩展会从随包提供的模板自动生成 `.prophet/subagents/*.md`。不论工作区原先是否已有 `.prophet/`，都无需手工复制。多根工作区的每个根目录分别生成自己的文件。可直接在聊天中指定下列角色，例如“请调用 `CodeReviewer` 审查当前改动，不修改文件”。
+
+| 工作阶段 | 调用名称 |
+| --- | --- |
+| 需求与计划 | `ProductManager`、`ProjectManager` |
+| 交互与架构 | `InteractionDesigner`、`FrontendArchitect`、`BackendArchitect`、`DatabaseDesigner` |
+| 实现 | `FrontendDeveloper`、`BackendDeveloper` |
+| 评审与文档 | `CodeReviewer`、`Documentarian`、`Localizer` |
+| 交付与运维 | `DevOps`、`SRE` |
+
+角色模板参考 CharacterManagement 的工作流。实际委派只使用当前工作区的角色文件，不直接调用扩展内的模板。初始化和 **Prophet: Refresh Workspace Prompts** 只补缺失文件，不覆盖已有文件；如果不同文件已经有效注册同名角色，也不会生成重复角色。删除默认角色文件后，该角色不再可用，直到重载工作区或手动刷新时补回。
+
+可直接编辑生成的文件，也可用新文件添加角色。例如，将 `.prophet/subagents/code-reviewer.md` 改为：
 
 ```markdown
 ---
+name: CodeReviewer
 description: 审查代码变更，查找行为回归和遗漏的边界条件
-model: 代码审查模型
 ---
 
 阅读与任务相关的改动，按影响排序列出发现，并给出文件位置。
 ```
 
-默认以文件名（去掉 `.md`）作为调用名称，也可以在文件头用 `name` 指定。将 `model` 填为 Prophet 已保存的模型配置 ID 或唯一的显示名称；省略时继承当前聊天模型。每次委派都会读取当前工作区的注册文件，主 Agent 创建或修改角色后即可在同一轮调用。
+默认以文件名（去掉 `.md`）作为调用名称，也可以在文件头用 `name` 指定；名称区分大小写，同一工作区不要重复注册。可用 `model` 指定 Prophet 已保存的模型配置 ID 或唯一显示名称；省略时继承当前聊天模型。每次委派都会重新读取当前工作区文件，修改角色后无需刷新提示词。格式不正确的文件会报告注册错误，不会被默认模板静默替换。
+
+在 **Prophet 设置 → Agent → 子代理** 中，可为每个工作区根目录下的角色选择已保存的模型，或明确设为**跟随会话模型**。该选择覆盖 Markdown 中的 `model`，不改写文件；切回默认选项会重新采用文件设置。角色模型配置被删除后，请在此处重新选择。
 
 主 Agent 通过 `run_subagent` 传入任务和所需上下文。子 Agent 使用独立的消息历史，可以调用工作区工具，沿用当前聊天的终端审批、取消信号与单轮模型请求额度。任务完成后，工具结果显示角色、实际使用的模型配置和回复，由主 Agent 继续处理。
 
-每次委派时，主 Agent 可以用 `mode` 选择执行方式。默认的 `blocking` 会等待子 Agent 返回再继续。`background` 会立即返回任务 ID，主 Agent 可以同时处理独立工作，再用 `wait_subagent` 和该 ID 取得结果。若主 Agent 准备结束本轮时还有未领取的任务，Prophet 会等待这些任务并将结果交给主 Agent 汇总。点击 **Stop response** 会同时取消本轮的主 Agent 和后台任务。
+每次委派时，主 Agent 可以用 `mode` 选择执行方式。默认的 `blocking` 会等待子 Agent 返回再继续。`background` 会立即返回任务 ID，主 Agent 可以同时处理独立工作，再用 `wait_subagent` 和该 ID 取得结果。若主 Agent 准备结束本轮时还有未领取的任务，Prophet 会等待这些任务并将结果交给主 Agent 汇总。**子代理最大并发数**默认是 4，由同一 VS Code 窗口的所有会话共享，限额同时适用于同步与后台子代理。超出的任务按提交顺序排队，设为 0 则不限。点击 **Stop response** 会取消本轮的主 Agent，以及本轮正在运行或排队的子代理。
 
 ## 持久化与迁移
 
@@ -116,6 +130,7 @@ src/
 ├── review-state.ts    # 待审阅改动的范围和冲突计算
 └── editor.ts          # 行内补全与 Git 提交草稿
 media/                # 模型管理编辑器、聊天侧栏及活动栏图标
+resources/subagents/  # 随扩展打包的子代理模板
 test/                 # 协议、SQLite 持久化与模型导入测试
 ```
 

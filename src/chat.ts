@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { activeFolder, agentPrompt, editorContext } from "./agent/prompt";
 import { addUsage, runAgent, type AgentRequest, type AgentTrace, type SummaryCache } from "./agent/run";
-import { loadSubagents, subagentModel } from "./agent/subagents";
+import { defaultSubagentConcurrency, SubagentQueue } from "./agent/subagent-queue";
+import { loadSubagents, subagentModel, subagentModelKey, type SubagentModelPreference } from "./agent/subagents";
 import { inFolder, readWorkspaceFile, uriFor, WorkspaceTools } from "./agent/tools";
 import { conversationReader, memoryInstructions, workspaceMemory, workspacePromptInstructions, type WorkspacePrompts } from "./agent/workspace-prompts";
 import { discoverWorkspaceSkills, workspaceSkillContext, workspaceSkillInstructions } from "./agent/workspace-skills";
@@ -29,6 +30,7 @@ function icon(shape: string) {
 export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private sidebar?: vscode.WebviewView;
   private readonly tabs = new Map<string, Chat>();
+  private readonly subagentQueue: SubagentQueue;
   private selected?: Chat;
 
   private get view(): vscode.WebviewView | undefined { return (this.owner ?? this).sidebar; }
@@ -52,6 +54,8 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const root = vscode.workspace.workspaceFile ?? vscode.workspace.workspaceFolders?.[0]?.uri;
     this.workspace = root?.toString() ?? "no-workspace";
     this.conversation = conversation ?? randomUUID();
+    this.subagentQueue = owner?.subagentQueue ?? new SubagentQueue(() =>
+      vscode.workspace.getConfiguration("prophet").get("agent.maxConcurrentSubagents", defaultSubagentConcurrency));
     if (!owner) {
       const saved = context.workspaceState.get<{ ids: string[]; selected: string }>("prophet.tabs");
       const previous = context.workspaceState.get<string>("prophet.conversation");
@@ -93,6 +97,10 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
 
   refreshAll() {
     this.selected?.refresh();
+  }
+
+  updateSubagentConcurrency() {
+    this.subagentQueue.drain();
   }
 
   reload() {
@@ -934,12 +942,14 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       const updateUsage = () => { usage = childUsage.reduce(addUsage, parentUsage); };
       const autoApprove = () => this.autoApproveTerminal();
       tools = folder && workspaceDefinitions ? new WorkspaceTools(folder, abort.signal, this.review, workspaceDefinitions, skills, autoApprove,
-        async (name, task) => {
+        (name, task) => this.subagentQueue.run(abort.signal, async () => {
           const { agents, issues } = await loadSubagents(folder);
+          abort.signal.throwIfAborted();
           const role = agents.find(item => item.name === name);
           if (!role) throw new Error([`Unknown subagent "${name}" in ${folder.name}.`,
             `Registered names: ${agents.map(agent => agent.name).join(", ") || "(none)"}.`, ...issues].join("\n"));
-          const selected = subagentModel(role, model, this.models.list());
+          const preference = this.context.workspaceState.get<SubagentModelPreference>(subagentModelKey(folder.uri.toString(), name));
+          const selected = subagentModel(role, model, this.models.list(), preference);
           const childTools = new WorkspaceTools(folder, abort.signal, this.review,
             workspaceDefinitions.filter(tool => tool.name !== "run_subagent" && tool.name !== "wait_subagent"), skills, autoApprove);
           const childSystem = baseSystem + "\n\nSubagent instructions:\n" + role.prompt;
@@ -966,7 +976,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           });
           record(result.usage);
           return { text: `[${name} · ${selected.label}]\n${result.text || "(No text returned.)"}` };
-        }) : undefined;
+        })) : undefined;
       const workspaceTools = tools;
       const agentTools: Parameters<typeof runAgent>[5] = chatIds.size && definitions ? {
         definitions,

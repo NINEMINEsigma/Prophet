@@ -93,4 +93,5 @@ label .prophet-select { margin-top: 4px; }
 .setting-row > .prophet-select,
 .setting-actions > .prophet-select { width: auto; max-width: 100%; }
 .prophet-select[data-prophet-for="prompt-folder"],
-.prophet-select[data-prophet-for="skills-folder"] { max-width: min(45vw, 250px); }
+.prophet-select[data-prophet-for="skills-folder"],
+.prophet-select[data-prophet-for="subagent-folder"] { max-width: min(45vw, 250px); }

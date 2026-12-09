@@ -35,6 +35,12 @@ document.body.hidden = false;
   let promptFolder;
   let skillsFolder;
   let skillsRequest = 0;
+  let subagentFolder;
+  let subagentRequest = 0;
+  let subagentWriteRequest = 0;
+  let displayedSubagentFolder;
+  const subagentRows = new Map();
+  const subagentWrites = new Map();
   let lastSettings;
   let lastSkills;
   let lastCalls;
@@ -162,6 +168,7 @@ document.body.hidden = false;
     if (page === "models") postProphetMessage("models-ready");
     if (page === "usage") postProphetMessage("settings-usage");
     if (page === "skills") loadSkills();
+    if (page === "agent" && lastSettings) loadSubagents();
     if (page === "calls") {
       turn = turnId;
       get("call-filter").hidden = !turn;
@@ -187,7 +194,7 @@ document.body.hidden = false;
       else field.value = data.values[key];
     }
     get("data-file").textContent = data.dataFile;
-    for (const [id, previous] of [["prompt-folder", promptFolder], ["skills-folder", skillsFolder]]) {
+    for (const [id, previous] of [["prompt-folder", promptFolder], ["skills-folder", skillsFolder], ["subagent-folder", subagentFolder]]) {
       const selector = get(id);
       const selected = previous ?? data.folder;
       selector.replaceChildren(...data.folders.map(folder => new Option(folder.name, folder.id)));
@@ -196,6 +203,99 @@ document.body.hidden = false;
     }
     get("refresh-prompts").disabled = !data.trusted || !get("prompt-folder").value;
     if (page === "skills") loadSkills();
+    if (page === "agent") loadSubagents();
+  }
+
+  function loadSubagents() {
+    const folder = get("subagent-folder").value;
+    const available = Boolean(folder && lastSettings?.trusted);
+    get("subagent-rescan").disabled = !available;
+    if (!available || folder !== displayedSubagentFolder) {
+      displayedSubagentFolder = undefined;
+      get("subagent-models").hidden = get("subagent-issues").hidden = true;
+      get("subagent-status").textContent = !folder ? t("settings.subagents.noFolder")
+        : !available ? t("settings.subagents.untrusted") : t("settings.subagents.scanning");
+    }
+    const request = ++subagentRequest;
+    if (available) postProphetMessage("settings-subagents", { request, folder });
+  }
+
+  function subagentValue(preference) {
+    return preference === undefined ? "profile" : preference === null ? "follow" : `model:${preference}`;
+  }
+
+  function showSubagents(data) {
+    displayedSubagentFolder = data.folder;
+    get("subagent-rescan").disabled = !data.folder || !data.trusted;
+    get("subagent-status").textContent = !data.folder ? t("settings.subagents.noFolder")
+      : !data.trusted ? t("settings.subagents.untrusted") : data.agents.length ? "" : t("settings.subagents.none");
+    for (const row of subagentRows.values()) row.dispose?.();
+    subagentRows.clear();
+    const list = get("subagent-models");
+    list.hidden = !data.agents.length;
+    list.replaceChildren(...data.agents.map(agent => {
+      const key = JSON.stringify([data.folder, agent.name]);
+      const row = element("div", undefined, "setting-row subagent-row");
+      const summary = element("div", undefined, "subagent-summary");
+      summary.append(element("strong", agent.name), element("small", agent.description));
+      const choice = element("div", undefined, "subagent-choice");
+      const select = element("select");
+      select.setAttribute("aria-label", t("settings.subagents.modelFor", { name: agent.name }));
+      const profile = agent.model ? t("settings.subagents.useProfile", { model: agent.model }) : t("settings.subagents.defaultModel");
+      select.add(new Option(profile, "profile"));
+      select.add(new Option(t("settings.subagents.follow"), "follow"));
+      for (const model of data.models) select.add(new Option(model.label, subagentValue(model.id)));
+      const savedValue = subagentValue(agent.preference);
+      if (typeof agent.preference === "string" && !data.models.some(model => model.id === agent.preference)) {
+        const missing = new Option(t("settings.subagents.missingModel", { model: agent.preference }), savedValue);
+        missing.disabled = true;
+        select.add(missing);
+      }
+      const writing = subagentWrites.get(key);
+      select.value = writing?.value ?? savedValue;
+      select.disabled = Boolean(writing);
+      const feedback = element("small");
+      feedback.setAttribute("role", "status");
+      feedback.hidden = true;
+      choice.append(select, feedback);
+      row.append(summary, choice);
+      const control = { select, feedback, savedValue, dispose: window.ProphetDropdown.upgrade(select) };
+      subagentRows.set(key, control);
+      select.addEventListener("change", () => {
+        const value = select.value;
+        const preference = value === "follow" ? null : value === "profile" ? undefined : value.slice("model:".length);
+        const request = ++subagentWriteRequest;
+        subagentWrites.set(key, { request, value });
+        feedback.hidden = true;
+        select.disabled = true;
+        postProphetMessage("settings-subagent-write", { folder: data.folder, name: agent.name, request, preference });
+      });
+      return row;
+    }));
+    get("subagent-issues").hidden = !data.issues.length;
+    get("subagent-issue-list").replaceChildren(...data.issues.map(issue => element("li", issue)));
+  }
+
+  function subagentResult(data) {
+    for (const [key, writing] of subagentWrites) {
+      if (data.request !== writing.request) continue;
+      subagentWrites.delete(key);
+      const control = subagentRows.get(key);
+      if (!control) return;
+      const { select, feedback } = control;
+      if (data.error) select.value = control.savedValue;
+      else control.savedValue = writing.value;
+      select.disabled = false;
+      feedback.hidden = false;
+      feedback.classList.toggle("settings-error", Boolean(data.error));
+      feedback.textContent = data.error ?? t("settings.saved");
+      if (page === "agent" && document.activeElement === document.body) {
+        queueMicrotask(() => {
+          if (document.activeElement === document.body) select.previousElementSibling?.focus({ preventScroll: true });
+        });
+      }
+      return;
+    }
   }
 
   function loadSkills() {
@@ -428,6 +528,8 @@ document.body.hidden = false;
         break;
       }
       case "settings-skills": if (data.request === skillsRequest) showSkills(data); break;
+      case "settings-subagents": if (data.request === subagentRequest && page === "agent") showSubagents(data); break;
+      case "settings-subagent-result": subagentResult(data); break;
       case "settings-calls": if (data.request === listRequest) callRows(data); break;
       case "settings-call": if (data.request === detailRequest && page === "calls") showDetail(data.record); break;
       case "settings-usage": lastUsage = data.rows; usage.update(data.rows); break;
@@ -448,6 +550,8 @@ document.body.hidden = false;
   get("prompt-folder").addEventListener("change", event => { promptFolder = event.currentTarget.value; });
   get("skills-folder").addEventListener("change", event => { skillsFolder = event.currentTarget.value; loadSkills(); });
   get("skills-refresh").addEventListener("click", loadSkills);
+  get("subagent-folder").addEventListener("change", event => { subagentFolder = event.currentTarget.value; loadSubagents(); });
+  get("subagent-rescan").addEventListener("click", loadSubagents);
   for (const button of document.querySelectorAll("[data-command]")) {
     button.addEventListener("click", () => postProphetMessage("settings-command",
       { action: button.dataset.command, folder: get("prompt-folder").value }));

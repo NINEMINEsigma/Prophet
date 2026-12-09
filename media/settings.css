@@ -148,7 +148,16 @@
 #skills-status:not(:empty) { margin: 10px 0 14px; }
 #skills-issues { margin-top: 24px; }
 #skills-list strong, #skills-issues strong { overflow-wrap: anywhere; }
-#skills-folder { max-width: min(45vw, 250px); }
+#skills-folder, #subagent-folder { max-width: min(45vw, 250px); }
+
+.subagent-status:not(:empty) { margin-top: 10px; }
+#subagent-models, #subagent-issues { margin-top: 10px; }
+.subagent-row { flex-wrap: wrap; }
+.subagent-summary { flex: 1 1 210px; overflow-wrap: anywhere; }
+.subagent-choice { flex: 0 1 260px; min-width: min(100%, 160px); }
+.subagent-choice small { margin-block-start: 4px; }
+.subagent-choice .settings-error { color: var(--vscode-errorForeground, var(--muted)); }
+.subagent-issue-list { margin: 6px 0 0; padding-inline-start: 20px; color: var(--muted); overflow-wrap: anywhere; }
 
 .settings-table { margin-top: 14px; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
 .settings-table table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }

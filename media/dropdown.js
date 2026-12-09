@@ -206,12 +206,24 @@
       if (item && !item.disabled) commit(item.dataset.value);
     });
 
-    new MutationObserver(sync).observe(select, {
+    const observer = new MutationObserver(sync);
+    observer.observe(select, {
       childList: true, subtree: true, characterData: true, attributes: true,
       attributeFilter: ["disabled", "hidden", "selected", "value", "label"],
     });
-    select.form?.addEventListener("reset", () => setTimeout(sync, 0));
+    const form = select.form;
+    const reset = () => setTimeout(sync, 0);
+    form?.addEventListener("reset", reset);
     sync();
+    // Dynamic lists dispose the dropdown before removing its backing select.
+    return () => {
+      if (active?.trigger === trigger) closeActive();
+      if (suppress === trigger) suppress = undefined;
+      observer.disconnect();
+      form?.removeEventListener("reset", reset);
+      popup.remove();
+      trigger.remove();
+    };
   }
 
   // Replaces the native <datalist> menu of a text input with a themed listbox that

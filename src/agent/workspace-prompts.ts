@@ -4,6 +4,7 @@ import { asObject } from "../models";
 import type { ToolDefinition } from "../provider-tools";
 import { defaultSummaryPrompt } from "./summary-prompt";
 import { agentPrompt } from "./prompt";
+import { defaultSubagentTemplates, loadSubagents } from "./subagents";
 import { inFolder, workspaceToolDefinitions } from "./tools";
 
 type AgentPrompts = {
@@ -50,7 +51,8 @@ export async function workspaceMemory(folder: vscode.WorkspaceFolder) {
 }
 
 export const workspacePromptInstructions = [
-  "Register subagents in .prophet/subagents/<name>.md. Use a YAML header with description, optional name (defaults to filename stem), and optional model (saved configuration ID or unique display name, defaults to the current chat model). The Markdown body is the subagent's role prompt.",
+  "Prophet creates editable default subagent profiles in .prophet/subagents at workspace initialization or refresh, without overwriting existing files. Delegate by exact name when a role helps with the task or the user requests it. Pass the scope, relevant inputs, and expected deliverable; a subagent does not receive the parent conversation.",
+  "To change a subagent, edit its existing .prophet/subagents/<name>.md file. To add a role, create a new file with a unique name. Use a YAML header with description, optional name (defaults to filename stem), and optional model (saved configuration ID or unique display name, defaults to the current chat model). Prophet Settings → Agent can override the model for each workspace role without editing this file. The Markdown body is the subagent's role prompt.",
   "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. The conversation summary prompt is .prophet/system/summary.md. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
   "When the user asks to change a workspace prompt, read the corresponding Markdown file and edit it with workspace tools. In a tool prompt, keep the parameter headings tied to the tool's existing argument names.",
   "After editing system or tool prompts, ask the user to save changes and run Prophet: Refresh Workspace Prompts with an editor from that workspace folder active. Subagent registrations are read when invoked.",
@@ -103,12 +105,22 @@ async function restoreFile(parent: vscode.Uri, filename: string, content: string
   if (await statIfExists(file)) return;
   const temporary = vscode.Uri.joinPath(parent, `.prophet-restore-${randomUUID()}.tmp`);
   try {
-    await fs.writeFile(temporary, Buffer.from(content + "\n"));
+    await fs.writeFile(temporary, Buffer.from(content.endsWith("\n") ? content : content + "\n"));
     await fs.rename(temporary, file, { overwrite: false });
   } catch (error) {
     await fs.delete(temporary, { useTrash: false }).then(undefined, () => {});
     if (!isFileError(error, "FileExists") || !await statIfExists(file)) throw error;
   }
+}
+
+async function restorePromptFiles(folder: vscode.WorkspaceFolder, parent: vscode.Uri,
+  files: readonly { filename: string; content: string }[]) {
+  if (!files.length) return;
+  const info = await statIfExists(parent);
+  if (info && info.type !== vscode.FileType.Directory) return;
+  if (!info) await fs.createDirectory(parent);
+  await inFolder(folder, parent);
+  for (const { filename, content } of files) await restoreFile(parent, filename, content);
 }
 
 async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: vscode.Uri) {
@@ -123,22 +135,17 @@ async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: v
   if (!rootInfo) await fs.createDirectory(root);
   else if (rootInfo.type !== vscode.FileType.Directory) return;
   await inFolder(folder, root);
-  if (!deleted) {
-    const subagents = vscode.Uri.joinPath(root, "subagents");
-    if (!await statIfExists(subagents)) await fs.createDirectory(subagents);
-  }
   for (const { directory, files } of promptTemplates) {
     const parent = vscode.Uri.joinPath(root, directory);
     const candidates = !deleted || deleted.path === parent.path
       ? files : files.filter(({ filename }) => vscode.Uri.joinPath(parent, filename).path === deleted.path);
-    if (!candidates.length) continue;
-    const info = await statIfExists(parent);
-    if (info && info.type !== vscode.FileType.Directory) continue;
-    if (!info) await fs.createDirectory(parent);
-    await inFolder(folder, parent);
-    for (const { filename, content } of candidates) await restoreFile(parent, filename, content);
+    await restorePromptFiles(folder, parent, candidates);
   }
   if (!deleted) {
+    const { agents } = await loadSubagents(folder);
+    const registeredNames = new Set(agents.map(({ name }) => name));
+    const files = (await defaultSubagentTemplates()).filter(({ name }) => !registeredNames.has(name));
+    await restorePromptFiles(folder, vscode.Uri.joinPath(root, "subagents"), files);
     const memory = vscode.Uri.joinPath(root, "memory");
     await fs.createDirectory(memory);
     await inFolder(folder, memory);

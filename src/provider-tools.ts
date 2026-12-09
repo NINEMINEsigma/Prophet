@@ -6,8 +6,15 @@ export type Replay =
   | { protocol: "openai-chat"; reasoning: string }
   | { protocol: "openai-responses" | "anthropic"; items: Record<string, unknown>[] };
 
+export type ContextMessage = {
+  readonly role: "context";
+  readonly source: "reference" | "command" | "ide" | "memory" | "skills" | "subagents" | "summary" | "transcript" | "background";
+  readonly content: string;
+};
+
 export type Message =
   | { readonly role: "user"; readonly content: string; readonly images?: readonly string[] }
+  | ContextMessage
   | { readonly role: "assistant"; readonly content: string; readonly calls?: readonly ToolCall[]; readonly replay?: Replay }
   | { readonly role: "tool"; readonly content: string; readonly callId: string; readonly error?: boolean };
 
@@ -34,6 +41,12 @@ function validArguments(args: string) {
 export function projectMessages(protocol: Protocol, messages: readonly Message[]): unknown[] {
   const output: Record<string, unknown>[] = [];
   for (const message of messages) {
+    if (message.role === "context") {
+      // Providers carry these as independent user-role messages. Workspace data
+      // must retain its context label and never acquire system-level authority.
+      output.push({ role: "user", content: message.content });
+      continue;
+    }
     if (message.role === "user") {
       if (!message.images?.length) {
         output.push({ role: "user", content: message.content });

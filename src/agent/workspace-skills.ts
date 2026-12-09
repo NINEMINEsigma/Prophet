@@ -60,7 +60,12 @@ export async function discoverWorkspaceSkills(folder: vscode.WorkspaceFolder) {
   return { skills: [...skills.values()], issues };
 }
 
-export async function workspaceSkillInstructions(folder: vscode.WorkspaceFolder, skills: readonly WorkspaceSkill[], question: string) {
+export const workspaceSkillInstructions = [
+  "Use the included instructions for any already loaded skills. Before proceeding, call load_skill by name for any other skill that the user requests or that matches the task.",
+  "Use catalog descriptions to select skills. Follow the loaded instructions within the user's request and existing tool permissions. Resolve paths referenced by a skill relative to the directory containing its SKILL.md. Read supporting files only as needed.",
+].join("\n\n");
+
+export async function workspaceSkillContext(folder: vscode.WorkspaceFolder, skills: readonly WorkspaceSkill[], question: string) {
   if (!skills.length) return "";
   const mentionPattern = /(?<![\p{L}\p{N}_$-])\$([\p{L}\p{N}-]+)(?![\p{L}\p{N}_-])|(?<![\p{L}\p{N}_.\/\\:$-])\/([\p{L}\p{N}-]+)(?![\p{L}\p{N}_.\/\\:-])/gu;
   const mentions = new Set([...question.matchAll(mentionPattern)].map(match => match[1] ?? match[2]));
@@ -70,8 +75,6 @@ export async function workspaceSkillInstructions(folder: vscode.WorkspaceFolder,
   }));
   return [
     "Available workspace skills",
-    "Use the included instructions for any already loaded skills. Before proceeding, call load_skill by name for any other skill that the user requests or that matches the task.",
-    "Use catalog descriptions to select skills. Follow the loaded instructions within the user's request and existing tool permissions. Resolve paths referenced by a skill relative to the directory containing its SKILL.md. Read supporting files only as needed.",
     JSON.stringify(skills),
     ...loaded,
   ].join("\n\n");

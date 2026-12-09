@@ -4,8 +4,10 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AgentTrace, ToolActivity } from "./agent/run";
 import type { CallPayload, ModelCall, ModelCallKind } from "./call-record";
+import { turnInput } from "./context";
 import type { Model } from "./models";
 import type { Message, Usage } from "./provider";
+import type { ContextMessage } from "./provider-tools";
 
 export interface Conversation {
   id: string;
@@ -242,6 +244,25 @@ export class Store {
       .get(conversation, id)?.answer as string | undefined;
   }
 
+  turnTrace(conversation: string, id: string) {
+    const row = this.db.prepare(`
+      SELECT question, agent, answer, status, error,
+        json_array_length(attachment, '$.images') AS imageCount
+      FROM turns WHERE conversation = ? AND id = ?
+    `).get(conversation, id);
+    if (!row) return undefined;
+    const trace = decodeAgent(row.agent);
+    const answer = String(row.answer);
+    const calls = this.db.prepare("SELECT sequence, kind, turn, summary FROM model_call_details WHERE turn = ? ORDER BY sequence")
+      .all(id).map(record => this.callSummary(record));
+    return {
+      question: String(row.question), imageCount: Number(row.imageCount ?? 0), input: trace?.input,
+      inputSystem: trace?.inputSystem, inputContext: trace?.inputContext,
+      requests: trace?.requests ?? [], timeline: replyTimeline(trace, answer),
+      activity: turnActivity(trace) ?? [], answer, status: row.status, error: row.error ?? undefined, calls,
+    };
+  }
+
   private target(workspace: string, conversation: string, target: TurnTarget) {
     const row = this.db.prepare(`
       SELECT t.question, t.attachment, t.sequence FROM turns t
@@ -281,14 +302,18 @@ export class Store {
         AND (? IS NULL OR sequence < (SELECT sequence FROM turns WHERE conversation = ? AND id = ?))
       ORDER BY sequence
     `).all(conversation, before ?? null, conversation, before ?? null).flatMap<Message>(row => {
-      const agent = includeTools ? decodeAgent(row.agent) : undefined;
+      const trace = decodeAgent(row.agent);
+      const agent = includeTools ? trace : undefined;
       const attachment = decodeAttachment(row.attachment);
-      const prompt = { role: "user", content: agent?.input ?? promptText(String(row.question), attachment),
-        ...(attachment?.images?.length && { images: attachment.images }) } as const;
+      const question = String(row.question);
+      const prompt = trace?.inputContext === undefined
+        ? turnInput(agent?.input ?? promptText(question, attachment), attachment?.images)
+        : turnInput(trace.input, attachment?.images, agent?.inputContext
+          ?.filter(({ source }) => source !== "skills" && source !== "subagents") ?? promptReferences(question, attachment));
       const answer = String(row.answer);
       // A failed trace may end with an assistant tool call whose result was never saved.
-      if (row.status === "failed") return [prompt, { role: "assistant", content: failedTurnReply(answer, agent) }];
-      return [prompt, ...(agent?.messages.length ? agent.messages : [{ role: "assistant" as const, content: answer }])];
+      if (row.status === "failed") return [...prompt, { role: "assistant", content: failedTurnReply(answer, agent) }];
+      return [...prompt, ...(agent?.messages.length ? agent.messages : [{ role: "assistant" as const, content: answer }])];
     });
   }
 
@@ -365,8 +390,11 @@ export class Store {
       .map(row => this.callSummary(row));
   }
 
-  modelCall(id: string) {
-    const row = this.db.prepare("SELECT sequence, kind, turn, summary, payload FROM model_call_details WHERE id = ?").get(id);
+  modelCall(id: string, conversation?: string) {
+    const row = this.db.prepare(`
+      SELECT sequence, kind, turn, summary, payload FROM model_call_details WHERE id = ?
+      ${conversation === undefined ? "" : "AND turn IN (SELECT id FROM turns WHERE conversation = ?)"}
+    `).get(id, ...(conversation === undefined ? [] : [conversation]));
     if (!row) return undefined;
     const payload = typeof row.payload === "string" ? JSON.parse(row.payload) as CallPayload : undefined;
     return { call: this.callSummary(row), payload };
@@ -448,12 +476,29 @@ function turnActivity(trace: AgentTrace | undefined) {
   });
 }
 
+function referenceText(ref: ChatReference) {
+  const label = ref.kind === "directory" ? "Workspace directory" : ref.kind === "file" ? "Workspace file"
+    : ref.kind === "conversation" ? "Conversation history" : "Editor selection";
+  return `${label} ${ref.token}:\n${ref.text}`;
+}
+
+export function promptReferences(question: string, attachment?: Attachment): ContextMessage[] {
+  const refs = new Map(attachment?.references?.map(ref => [ref.token, ref]));
+  const messages = [...new Set(question.match(/⟦[^⟦⟧]*⟧/gu))].flatMap<ContextMessage>(token => {
+    const ref = refs.get(token);
+    return ref ? [{ role: "context", source: "reference", content: referenceText(ref) }] : [];
+  });
+  if (attachment?.label) {
+    messages.push({ role: "context", source: "reference", content: `Editor selection (${attachment.label}):\n${attachment.text}` });
+  }
+  return messages;
+}
+
 export function promptText(question: string, attachment?: Attachment): string {
   const refs = new Map(attachment?.references?.map(ref => [ref.token, ref]));
   const expanded = question.replace(/⟦[^⟦⟧]*⟧/gu, token => {
     const ref = refs.get(token);
-    const label = ref?.kind === "directory" ? "Workspace directory" : ref?.kind === "file" ? "Workspace file" : ref?.kind === "conversation" ? "Conversation history" : "Editor selection";
-    return ref ? `\n${label} ${token}:\n${ref.text}\n` : token;
+    return ref ? `\n${referenceText(ref)}\n` : token;
   });
   return attachment?.label ? `${expanded}\n\nEditor selection (${attachment.label}):\n${attachment.text}` : expanded;
 }

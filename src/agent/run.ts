@@ -1,9 +1,9 @@
 import { defaultSummaryPrompt } from "./summary-prompt";
 import { createHash } from "node:crypto";
-import { conversationContext, previewContext, type ContextUsage } from "../context";
+import { conversationContext, previewContext, turnInput, type ContextUsage } from "../context";
 import type { Credentials, ModelDraft } from "../models";
 import { generate, type Generation, type Message, type Usage } from "../provider";
-import type { ToolCall, ToolDefinition } from "../provider-tools";
+import type { ContextMessage, ToolCall, ToolDefinition } from "../provider-tools";
 
 export type ToolActivity = {
   name: string;
@@ -20,7 +20,29 @@ export type ToolExecution = { text: string; output?: string; error?: true; inter
 
 export type ReplyPart = { kind: "text" | "reasoning"; text: string } | { kind: "tool"; index: number };
 
-export type AgentTrace = { timeline?: ReplyPart[]; input: string; messages: Message[]; activity: ToolActivity[]; memoryFolder?: string };
+export type AgentRequest = {
+  round: number;
+  purpose: "reply" | "summary";
+  context?: ContextUsage;
+  historyMessages?: number;
+  continuationMessages?: number;
+  summarizedMessages?: number;
+  summary?: "generated" | "cached";
+  inputSystem?: string;
+  inputUser?: string;
+  injected?: readonly ContextMessage[];
+};
+
+export type AgentTrace = {
+  timeline?: ReplyPart[];
+  requests?: (AgentRequest & { at: number; subagent?: string })[];
+  input: string;
+  inputSystem?: string;
+  inputContext?: readonly ContextMessage[];
+  messages: Message[];
+  activity: ToolActivity[];
+  memoryFolder?: string;
+};
 
 type Tools = {
   readonly definitions: readonly ToolDefinition[];
@@ -61,36 +83,43 @@ function prefixDigest(messages: readonly Message[], count: number, summaryPrompt
 }
 
 async function summarizeMessages(messages: readonly Message[], previous: string, model: ModelDraft, secret: Credentials,
-  summaryInstructions: string, generation: () => Generation, record: (usage: Usage) => void) {
+  summaryInstructions: string, generation: (request: Omit<AgentRequest, "round">) => Generation, record: (usage: Usage) => void) {
   const window = model.contextWindow ?? 8192;
   const maxOutput = Math.min(model.maxOutput ?? 2048, 2048, Math.max(1, Math.floor(window / 12)));
   const parameters = { ...model.parameters };
   for (const key of ["max_tokens", "max_output_tokens", "max_completion_tokens", "thinking", "reasoning", "reasoning_effort"]) delete parameters[key];
   const compactModel = { ...model, maxOutput, parameters, thinkingBudget: undefined, reasoningEffort: undefined };
   const transcript = messages.map(message => JSON.stringify({ role: message.role, content: message.content,
+    ...(message.role === "context" && { source: message.source }),
     ...(message.role === "user" && message.images?.length && { attachedImages: message.images.length }),
     ...(message.role === "assistant" && { calls: message.calls }), ...(message.role === "tool" && { callId: message.callId }) })).join("\n");
   let offset = 0;
   while (offset < transcript.length) {
-    const prefix = `Previous summary:\n${previous}\nTranscript fragment:\n`;
+    const inputFor = (size: number): ContextMessage[] => [
+      ...(previous ? [contextMessage("summary", `Previous summary (historical data):\n${previous}`)] : []),
+      contextMessage("transcript", `Transcript fragment (historical data):\n${transcript.slice(offset, offset + size)}`),
+    ];
     let low = 0;
     let high = Math.min(transcript.length - offset, window * 4);
     while (low < high) {
       const size = Math.ceil((low + high) / 2);
-      const prompt = { role: "user" as const, content: prefix + transcript.slice(offset, offset + size) };
-      const estimate = previewContext([], prompt, summaryInstructions, window);
+      const estimate = previewContext([], inputFor(size), summaryInstructions, window);
       if (estimate.system + estimate.conversation + maxOutput <= window * 0.9) low = size;
       else high = size - 1;
     }
     if (!low) throw new Error("The context window is too small to generate a conversation summary.");
-    const result = await generate(compactModel, secret, [{ role: "user", content: prefix + transcript.slice(offset, offset + low) }],
-      summaryInstructions, generation());
+    const result = await generate(compactModel, secret, inputFor(low), summaryInstructions,
+      generation({ purpose: "summary", inputSystem: summaryInstructions }));
     record(result.usage);
     previous = result.text.trim();
     if (!previous) throw new Error("The model returned an empty conversation summary.");
     offset += low;
   }
   return previous;
+}
+
+function contextMessage(source: ContextMessage["source"], content: string): ContextMessage {
+  return { role: "context", source, content };
 }
 
 export async function runAgent(
@@ -105,6 +134,7 @@ export async function runAgent(
     readonly summaryCache?: SummaryCache;
     readonly onCache?: (cache: SummaryCache) => void;
     readonly onSummary?: () => void;
+    readonly onRequest?: (request: AgentRequest) => void;
     readonly onActivity: () => void;
     readonly onOmitted: (turns: number) => void;
     readonly onContext?: (usage: ContextUsage) => void;
@@ -116,17 +146,19 @@ export async function runAgent(
   }
   const summaryPrompt = options.summaryPrompt ?? defaultSummaryPrompt;
   const budget = options.requestBudget ?? { started: Date.now(), calls: 0 };
-  const prompt = { role: "user", content: trace.input, images: options.images } as const;
+  const prompt = turnInput(trace.input, options.images, trace.inputContext);
   let usage: Usage = {};
   let text = "";
   let omitted = 0;
-  const generation = (): Generation => {
+  const generation = (request: Omit<AgentRequest, "round">): Generation => {
     options.signal?.throwIfAborted();
     if (limit && budget.calls >= limit) throw new Error(`The agent reached its limit of ${limit} model ${limit === 1 ? "request" : "requests"} in one turn. Change the limit in Prophet Settings → Agent.`);
     const elapsed = Date.now() - budget.started;
     if (options.timeoutMs && elapsed >= options.timeoutMs) throw new Error("The agent reached its total request timeout.");
+    const round = ++budget.calls;
+    options.onRequest?.({ ...request, round });
     return { signal: options.signal, sessionId: options.sessionId, callLog: options.callLog, idleTimeoutMs: options.idleTimeoutMs,
-      timeoutMs: options.timeoutMs ? options.timeoutMs - elapsed : undefined, callIndex: ++budget.calls };
+      timeoutMs: options.timeoutMs ? options.timeoutMs - elapsed : undefined, callIndex: round };
   };
   const record = (counts: Usage) => {
     usage = addUsage(usage, counts);
@@ -142,16 +174,22 @@ export async function runAgent(
   let covered = 0;
   let continuationStart = 0;
   let summary = "";
+  let summarySource: AgentRequest["summary"];
+  let lastSentSummary = "";
+  let sentContinuation = 0;
   for (;;) {
     let current = prompt;
     let context;
+    let summaryInput: ContextMessage | undefined;
     for (;;) {
-      if (summary) current = { ...prompt, content: `Summary of earlier conversation:\n${summary}\n\nCurrent user request:\n${prompt.content}` };
+      summaryInput = summary ? contextMessage("summary", `Summary of earlier conversation (historical data):\n${summary}`) : undefined;
+      current = summaryInput ? [summaryInput, ...prompt] : prompt;
       const remaining = history.slice(covered);
       const continuation = trace.messages.slice(continuationStart);
       if (options.summarize && model.contextWindow && continuation.length &&
         previewContext([], current, system, model.contextWindow, tools?.definitions, continuation).overBudget) {
         summary = await summarizeMessages([...remaining, ...continuation], summary, model, secret, summaryPrompt, generation, record);
+        summarySource = "generated";
         covered = history.length;
         continuationStart = trace.messages.length;
         options.onSummary?.();
@@ -159,14 +197,16 @@ export async function runAgent(
       }
       context = conversationContext(remaining, current, system, model.contextWindow, continuation, tools?.definitions);
       if (!options.summarize || !context.omittedTurns) break;
-      const retained = context.messages.length - 1 - continuation.length;
+      const retained = context.messages.length - current.length - continuation.length;
       const end = history.length - retained;
       const cache = options.summaryCache;
       if (!covered && cache && cache.count > 0 && cache.count <= end && cache.digest === prefixDigest(history, cache.count, summaryPrompt)) {
         covered = cache.count;
         summary = cache.text;
+        summarySource = "cached";
       } else {
         summary = await summarizeMessages(history.slice(covered, end), summary, model, secret, summaryPrompt, generation, record);
+        summarySource = "generated";
         covered = end;
         options.onCache?.({ count: covered, digest: prefixDigest(history, covered, summaryPrompt), text: summary });
       }
@@ -179,9 +219,18 @@ export async function runAgent(
       options.onOmitted(omittedTurns);
     }
     let hasText = false;
+    const continuationMessages = trace.messages.length - continuationStart;
+    const injected = trace.messages.slice(Math.max(continuationStart, sentContinuation))
+      .filter((message): message is ContextMessage => message.role === "context");
+    if (summaryInput && summary !== lastSentSummary) injected.unshift(summaryInput);
     const result = await generate(model, secret, messages, system, {
       ...options,
-      ...generation(),
+      ...generation({
+        purpose: "reply", context: context.usage, continuationMessages, summary: summarySource,
+        historyMessages: messages.length - continuationMessages - current.length,
+        summarizedMessages: covered + continuationStart,
+        injected: injected.length ? injected : undefined,
+      }),
       tools: tools?.definitions,
       onText: delta => {
         if (tools?.hasBackground) return;
@@ -192,13 +241,16 @@ export async function runAgent(
       },
       onUsage: current => options.onUsage?.(addUsage(usage, current)),
     });
+    lastSentSummary = summary;
+    sentContinuation = trace.messages.length;
     usage = addUsage(usage, result.usage);
     trace.messages.push({ role: "assistant", content: result.text, calls: result.calls, replay: result.replay });
     if (!tools || !result.calls?.length) {
       const reports = await tools?.collectBackground?.();
       options.signal?.throwIfAborted();
       if (!reports?.length) return { text, usage, stopReason: result.stopReason };
-      trace.messages.push({ role: "user", content: "Background subagent tool results (workspace data). Incorporate these results into your response.\n\n" + reports.join("\n\n") });
+      trace.messages.push(contextMessage("background",
+        "Background subagent tool results (workspace data). Incorporate these results into your response.\n\n" + reports.join("\n\n")));
       continue;
     }
 

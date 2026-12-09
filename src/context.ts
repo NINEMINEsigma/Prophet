@@ -1,5 +1,5 @@
 import type { Message } from "./provider";
-import type { ToolDefinition } from "./provider-tools";
+import type { ContextMessage, ToolDefinition } from "./provider-tools";
 
 export interface ContextUsage {
   window?: number;
@@ -28,6 +28,10 @@ const messageTokens = (message: Message) => 8 + textTokens(message.content)
   : 0);
 const contextBudget = (window: number) => window - Math.floor(window / 10);
 const conversationTokens = (messages: readonly Message[]) => messages.reduce((sum, message) => sum + messageTokens(message), 0);
+
+export function turnInput(content: string, images?: readonly string[], injections?: readonly ContextMessage[]): Message[] {
+  return [{ role: "user", content, ...(images?.length && { images }) }, ...injections ?? []];
+}
 
 function promptTokens(system: string, tools?: readonly ToolDefinition[]) {
   const tokens = textTokens(system);
@@ -73,17 +77,19 @@ function contextPlan(
 }
 
 export function previewContext(
-  history: readonly Message[], prompt: Message, system: string, window: number | undefined, tools?: readonly ToolDefinition[],
+  history: readonly Message[], prompt: Message | readonly Message[], system: string, window: number | undefined, tools?: readonly ToolDefinition[],
   continuation: readonly Message[] = [],
 ): ContextUsage {
-  return contextPlan(history, [prompt, ...continuation], system, window, tools).usage;
+  const input = "role" in prompt ? [prompt] : prompt;
+  return contextPlan(history, [...input, ...continuation], system, window, tools).usage;
 }
 
 export function conversationContext(
-  history: readonly Message[], prompt: Message, system: string, window: number | undefined,
+  history: readonly Message[], prompt: Message | readonly Message[], system: string, window: number | undefined,
   continuation: readonly Message[] = [], tools?: readonly ToolDefinition[],
 ) {
-  const current = [prompt, ...continuation];
+  const input = "role" in prompt ? [prompt] : prompt;
+  const current = [...input, ...continuation];
   const { first, usage } = contextPlan(history, current, system, window, tools);
   if (window !== undefined && usage.overBudget) throw contextError(usage.system + usage.tools + usage.conversation, window);
   return { messages: [...history.slice(first), ...current], omittedTurns: usage.omittedTurns, usage };

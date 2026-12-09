@@ -52,6 +52,7 @@
   let readingImages = false;
 
   const send = (type, data) => vscode.postMessage({ type, conversation: state?.conversation, ...data });
+  const trace = window.createProphetChatTrace?.(get, t, send);
 
   function keepDraft() {
     if (!state) return;
@@ -1133,6 +1134,7 @@
     const wasEditing = state?.editing;
     const previousTurns = state?.turns;
     state = incoming;
+    trace?.update(state);
     if (changed || wasEditing !== state.editing || state.busy) {
       pendingMention = undefined;
       question.readOnly = false;
@@ -1208,7 +1210,7 @@
     updateSendButton();
     get("stop").hidden = !state.busy;
     if (state.accepted || typeof state.draft === "string"
-      || (wasBusy && !state.busy && !document.activeElement?.closest(".tool, .tool-chain, .reasoning"))) question.focus();
+      || (wasBusy && !state.busy && !trace?.visible && !document.activeElement?.closest(".tool, .tool-chain, .reasoning"))) question.focus();
   }
 
   window.addEventListener("message", ({ data }) => {
@@ -1223,6 +1225,7 @@
       vscode.setState({ drafts });
     }
     if (data.type === "state") render(data);
+    trace?.receive(data);
     if (data.type === "mention-options" && skillMenu?.marker === "@" && skillMenu.request === data.request) {
       skillMenu.items = data.items;
       updateSkillSuggestions();

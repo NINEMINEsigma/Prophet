@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.2.61",
+  "version": "0.2.64",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,
@@ -97,6 +97,11 @@
         "category": "Prophet"
       },
       {
+        "command": "prophet.triggerInlineCompletion",
+        "title": "Trigger Smart Tab",
+        "category": "Prophet"
+      },
+      {
         "command": "prophet.generateCommit",
         "title": "Draft Commit Message from Staged Changes",
         "category": "Prophet"
@@ -148,6 +153,11 @@
       }
     ],
     "keybindings": [
+      {
+        "command": "prophet.triggerInlineCompletion",
+        "key": "alt+\\",
+        "when": "editorTextFocus && !editorReadonly && isWorkspaceTrusted && (resourceScheme == file || resourceScheme == vscode-remote)"
+      },
       {
         "command": "prophet.attachSelection",
         "key": "ctrl+alt+l",
@@ -240,7 +250,7 @@
           "type": "boolean",
           "default": false,
           "scope": "application",
-          "description": "Enable automatic inline completions. This sends nearby text from the active editor to the chosen model in trusted workspaces."
+          "description": "Enable automatic inline completions in trusted workspaces. When off, you can still request a completion with Prophet: Trigger Smart Tab. Both modes send nearby editor text to the selected completion model."
         }
       }
     }

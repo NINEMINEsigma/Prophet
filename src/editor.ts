@@ -1,7 +1,27 @@
 import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
+import { t } from "./i18n";
 import { activeReviewUri } from "./review-editor";
 import type { ModelManager } from "./model-manager";
+
+export const inlineDocumentSelector = [{ scheme: "file" }, { scheme: "vscode-remote" }];
+
+const inlineStatusIcons = {
+  idle: "sparkle",
+  waiting: "clock",
+  generating: "loading~spin",
+  ready: "check",
+  empty: "circle-slash",
+  cancelled: "circle-slash",
+  failed: "warning",
+};
+
+type InlineStatus = keyof typeof inlineStatusIcons;
+
+interface InlineAttempt {
+  document: vscode.TextDocument;
+  status: InlineStatus;
+}
 
 interface Repository {
   readonly rootUri: vscode.Uri;
@@ -20,13 +40,60 @@ interface GitExtension {
 export class EditorFeatures implements vscode.Disposable {
   private readonly requests = new Set<AbortController>();
   private readonly output = vscode.window.createOutputChannel("Prophet");
+  private readonly inlineStatus = vscode.window.createStatusBarItem("prophet.smartTab", vscode.StatusBarAlignment.Right, 50);
+  private inlineAttempt?: InlineAttempt;
   private lastReport = 0;
 
-  constructor(private readonly models: ModelManager) {}
+  constructor(private readonly models: ModelManager, private readonly extensionId: string) {
+    this.inlineStatus.command = "prophet.triggerInlineCompletion";
+    this.refreshInlineStatus();
+  }
 
   dispose() {
+    this.inlineAttempt = undefined;
     for (const request of this.requests) request.abort();
+    this.inlineStatus.dispose();
     this.output.dispose();
+  }
+
+  private supportsInline(document: vscode.TextDocument) {
+    return vscode.workspace.isTrusted && vscode.languages.match(inlineDocumentSelector, document) > 0 &&
+      Boolean(vscode.workspace.getWorkspaceFolder(document.uri));
+  }
+
+  refreshInlineStatus() {
+    const document = vscode.window.activeTextEditor?.document;
+    if (this.inlineAttempt?.document !== document) this.inlineAttempt = undefined;
+    if (!document || !this.supportsInline(document)) {
+      this.inlineStatus.hide();
+      return;
+    }
+    const name = t("inline.name");
+    const status = this.inlineAttempt?.status ?? "idle";
+    const label = status === "idle" ? name : `${name} · ${t(`inline.status.${status}`)}`;
+    this.inlineStatus.name = name;
+    this.inlineStatus.text = `$(${inlineStatusIcons[status]}) ${label}`;
+    this.inlineStatus.accessibilityInformation = { label, role: "button" };
+    this.inlineStatus.tooltip = status === "failed"
+      ? `${t("inline.failedHint")}\n${t("inline.triggerHint")}`
+      : t("inline.triggerHint");
+    this.inlineStatus.show();
+  }
+
+  private setInlineStatus(attempt: InlineAttempt, status: InlineStatus) {
+    if (this.inlineAttempt !== attempt) return;
+    attempt.status = status;
+    this.refreshInlineStatus();
+  }
+
+  async triggerInline() {
+    const editor = vscode.window.activeTextEditor;
+    if (!vscode.workspace.isTrusted) throw new Error(t("inline.trustRequired"));
+    if (!editor || !this.supportsInline(editor.document)) throw new Error(t("inline.fileRequired"));
+    if (!this.models.selected("inline")) throw new Error(t("inline.modelRequired"));
+    await vscode.commands.executeCommand("hideSuggestWidget");
+    if (vscode.window.activeTextEditor !== editor) return;
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger", { providerId: `${this.extensionId.toLowerCase()}:*` });
   }
 
   private cancellation(token: vscode.CancellationToken) {
@@ -44,23 +111,33 @@ export class EditorFeatures implements vscode.Disposable {
   }
 
   async inline(document: vscode.TextDocument, position: vscode.Position, context: vscode.InlineCompletionContext, token: vscode.CancellationToken) {
-    if (!vscode.workspace.isTrusted ||
-        !vscode.workspace.getWorkspaceFolder(document.uri) ||
-        !vscode.workspace.getConfiguration("prophet").get<boolean>("inline.enabled") ||
-        context.selectedCompletionInfo) return;
+    const automatic = context.triggerKind === vscode.InlineCompletionTriggerKind.Automatic;
+    if (token.isCancellationRequested || !this.supportsInline(document) || context.selectedCompletionInfo ||
+        (automatic && !vscode.workspace.getConfiguration("prophet").get<boolean>("inline.enabled"))) return;
     const model = this.models.selected("inline");
     if (!model) return;
     const version = document.version;
     const offset = document.offsetAt(position);
     const prefix = document.getText(new vscode.Range(document.positionAt(Math.max(0, offset - 5500)), position));
     const suffix = document.getText(new vscode.Range(position, document.positionAt(offset + 1800)));
-    if (!prefix.trim() && !suffix.trim()) return;
+    const hasContext = Boolean(prefix.trim() || suffix.trim());
+    if (automatic && !hasContext) return;
+    const attempt: InlineAttempt = { document, status: hasContext ? (automatic ? "waiting" : "generating") : "empty" };
+    if (vscode.window.activeTextEditor?.document === document) {
+      this.inlineAttempt = attempt;
+      this.refreshInlineStatus();
+    }
+    if (!hasContext) return;
     const request = this.cancellation(token);
+    const cancelStatus = () => this.setInlineStatus(attempt, "cancelled");
+    request.signal.addEventListener("abort", cancelStatus, { once: true });
+    let status: InlineStatus = "cancelled";
     try {
-      if (context.triggerKind === vscode.InlineCompletionTriggerKind.Automatic) {
+      if (automatic) {
         await delay(350, undefined, { signal: request.signal });
       }
-      if (document.version !== version) return;
+      if (request.signal.aborted || document.isClosed || document.version !== version) return;
+      this.setInlineStatus(attempt, "generating");
       const raw = await this.models.run("inline", model, [{
         role: "user",
         content: JSON.stringify({ language: document.languageId, prefix, suffix }),
@@ -68,18 +145,22 @@ export class EditorFeatures implements vscode.Disposable {
         signal: request.signal,
       });
       if (request.signal.aborted || document.isClosed || document.version !== version) return;
-      const unwrapped = /^\s*```[^\r\n]*\r?\n([\s\S]*?)\r?\n[ \t]*```\s*$/.exec(raw)?.[1] ?? raw;
-      const completion = unwrapped;
+      const completion = /^\s*```[^\r\n]*\r?\n([\s\S]*?)\r?\n[ \t]*```\s*$/.exec(raw)?.[1] ?? raw;
       if (completion && !suffix.startsWith(completion)) {
+        status = "ready";
         return [new vscode.InlineCompletionItem(completion, new vscode.Range(position, position))];
       }
+      status = "empty";
     } catch (error) {
+      status = "failed";
       if (!request.signal.aborted && Date.now() - this.lastReport > 30_000) {
         this.lastReport = Date.now();
         this.output.appendLine(`Inline: ${error instanceof Error ? error.message : "Request failed."}`);
       }
     } finally {
+      request.signal.removeEventListener("abort", cancelStatus);
       request.done();
+      this.setInlineStatus(attempt, request.signal.aborted ? "cancelled" : status);
     }
   }
 

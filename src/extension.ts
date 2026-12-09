@@ -5,7 +5,7 @@ import * as vscode from "vscode";
 import { activeFolder } from "./agent/prompt";
 import { WorkspacePrompts } from "./agent/workspace-prompts";
 import { Chat } from "./chat";
-import { EditorFeatures } from "./editor";
+import { EditorFeatures, inlineDocumentSelector } from "./editor";
 import { t } from "./i18n";
 import { ModelManager } from "./model-manager";
 import { ChangeReview } from "./review";
@@ -34,7 +34,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const loadPrompts = async (folders: readonly vscode.WorkspaceFolder[] = vscode.workspace.workspaceFolders ?? []) => {
     if (vscode.workspace.isTrusted) await Promise.all(folders.map(folder => prompts.get(folder)));
   };
-  const editor = new EditorFeatures(models);
+  const editor = new EditorFeatures(models, context.extension.id);
   const register = (command: string, handler: (argument: unknown) => unknown | Promise<unknown>) =>
     vscode.commands.registerCommand(command, async (argument: unknown) => {
       try {
@@ -49,22 +49,26 @@ export async function activate(context: vscode.ExtensionContext) {
     review,
     prompts,
     vscode.window.registerWebviewViewProvider("prophet.chat", chat),
+    vscode.window.onDidChangeActiveTextEditor(() => editor.refreshInlineStatus()),
     vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      editor.refreshInlineStatus();
       settings.postSettings();
       return loadPrompts();
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(({ added, removed }) => {
       for (const folder of removed) prompts.forget(folder);
       void loadPrompts(added);
+      editor.refreshInlineStatus();
       settings.postSettings();
     }),
-    vscode.languages.registerInlineCompletionItemProvider([{ scheme: "file" }, { scheme: "vscode-remote" }], {
+    vscode.languages.registerInlineCompletionItemProvider(inlineDocumentSelector, {
       provideInlineCompletionItems: (document, position, context, token) => editor.inline(document, position, context, token),
     }),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("prophet")) settings.postSettings();
       if (event.affectsConfiguration("prophet.inline.enabled")) settings.refresh();
       if (event.affectsConfiguration("prophet.ui.language")) {
+        editor.refreshInlineStatus();
         settings.postLanguage();
         review.setLanguage();
         chat.reload();
@@ -92,6 +96,7 @@ export async function activate(context: vscode.ExtensionContext) {
       }
     }),
     register("prophet.attachSelection", () => chat.attachSelection()),
+    register("prophet.triggerInlineCompletion", () => editor.triggerInline()),
     register("prophet.generateCommit", () => editor.generateCommit()),
     register("prophet.modelCalls", () => settings.show("calls")),
     register("prophet.openData", () => vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(directory))),

@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { isUnregisteredSetting } from "./configuration";
 
 const key = "agent.autoApproveTerminal";
 const fallbackKey = "prophet.terminalApprovalFallback";
@@ -17,8 +18,7 @@ export class TerminalApproval {
         await config.update(key, value, vscode.ConfigurationTarget.Global);
       } catch (error) {
         // A reloaded extension host can see the manifest before the settings writer does.
-        if (!(error instanceof Error) || !error.message.includes("prophet." + key)
-          || !/not a registered configuration/i.test(error.message)) throw error;
+        if (!isUnregisteredSetting(error, key)) throw error;
         await this.profile.update(fallbackKey, value);
         return;
       }

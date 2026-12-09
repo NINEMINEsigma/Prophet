@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
 import type { CallLog, ModelCallKind } from "./call-record";
+import { updateProphetSetting } from "./configuration";
 import { requireContext } from "./context";
+import { t } from "./i18n";
 import { readCursorModels, type ImportedModel } from "./import-cursor";
 import { decodeProfiles, encodeProfiles, planModelImport, type ModelChange } from "./model-import";
 import { asObject, credentials, endpointUrl, modelDraft, protocols, type Credentials, type Model, type ModelDraft } from "./models";
@@ -132,12 +134,9 @@ export class ModelManager implements vscode.Disposable {
     this.select("inline", model.id);
     const config = vscode.workspace.getConfiguration("prophet");
     if (!config.get("inline.enabled")) {
-      const enabled = await vscode.window.showInformationMessage(
-        "Enable inline completions? Prophet will send nearby editor text to this model in trusted workspaces.",
-        "Enable",
-      );
+      const enabled = await vscode.window.showInformationMessage(t("inline.enableAutomatic"), t("inline.enable"));
       if (!enabled) return false;
-      await config.update("inline.enabled", true, true);
+      await updateProphetSetting("inline.enabled", true);
     }
     return true;
   }

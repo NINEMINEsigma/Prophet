@@ -6,6 +6,7 @@ import { activeFolder } from "./agent/prompt";
 import { defaultMaxModelRequestsPerTurn, isModelRequestLimit } from "./agent/run";
 import { uriFor } from "./agent/tools";
 import { discoverWorkspaceSkills } from "./agent/workspace-skills";
+import { updateProphetSetting } from "./configuration";
 import { language, t } from "./i18n";
 import type { ModelManager, ModelTestResult } from "./model-manager";
 import { asObject, modelDraft, protocols, type Model } from "./models";
@@ -145,9 +146,7 @@ export class SettingsPanel implements vscode.Disposable {
     switch (key) {
       case "ui.language":
         if (value !== "auto" && value !== "zh-cn" && value !== "en") throw new Error(t("settings.error.language"));
-        await vscode.workspace.getConfiguration("prophet").update(key, value, vscode.ConfigurationTarget.Global);
-        this.postLanguage();
-        return;
+        break;
       case "agent.maxModelRequestsPerTurn":
         if (!isModelRequestLimit(value)) throw new Error(t("settings.error.requestLimit"));
         break;
@@ -175,7 +174,8 @@ export class SettingsPanel implements vscode.Disposable {
         break;
       default: throw new Error(t("settings.error.unknown"));
     }
-    await vscode.workspace.getConfiguration("prophet").update(key, value, vscode.ConfigurationTarget.Global);
+    await updateProphetSetting(key, value);
+    if (key === "ui.language") this.postLanguage();
   }
 
   private profile(message: Record<string, unknown>) {

@@ -4,6 +4,7 @@
 src/**
 scripts/**
 test/**
+quick_test/**
 output/**
 tsconfig.json
 **/*.js.map

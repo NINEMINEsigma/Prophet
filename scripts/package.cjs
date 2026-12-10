@@ -22,7 +22,9 @@ function nextVersion(current, options) {
   if (options.stable && options.modifier !== undefined) throw new Error("Choose either --stable or --modifier.");
   const modifier = options.stable ? undefined : options.modifier ?? parts[4];
   if (modifier !== undefined && !validModifier(modifier)) throw new Error("Use a modifier like beta.1 or rc.2.");
-  return `${major}.${minor}.${BigInt(parts[3]) + 1n}${modifier ? `-${modifier}` : ""}`;
+  const patch = options.patch ?? (major !== parts[1] || minor !== parts[2] ? "0" : String(BigInt(parts[3]) + 1n));
+  if (!integer.test(patch)) throw new Error("Patch version must be a non-negative integer.");
+  return `${major}.${minor}.${patch}${modifier ? `-${modifier}` : ""}`;
 }
 
 function versionUpdate(path, previous, next, count) {
@@ -85,7 +87,7 @@ function packageExtension(options) {
 
 try {
   const { values } = parseArgs({ options: {
-    major: { type: "string" }, minor: { type: "string" }, modifier: { type: "string" }, stable: { type: "boolean" },
+    major: { type: "string" }, minor: { type: "string" }, patch: { type: "string" }, modifier: { type: "string" }, stable: { type: "boolean" },
   } });
   packageExtension(values);
 } catch (error) {

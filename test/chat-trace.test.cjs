@@ -64,18 +64,18 @@ function fixture() {
     window, document: { createElement: tag => new Node(tag) }, requestAnimationFrame: callback => frames.push(callback),
   });
   const trace = window.createProphetChatTrace(get, key => key, (type, data) => sent.push({ type, ...data }));
-  const update = ids => {
-    trace.update({ conversation: "chat", turns: ids.map(id => ({ id, status: "complete", modelLabel: "Fixture" })) });
+  const update = (ids, activeTurn) => {
+    trace.update({ conversation: "chat", activeTurn, turns: ids.map(id => ({ id, status: "complete", modelLabel: "Fixture" })) });
     flush();
   };
-  const record = (id, sequence, changes = []) => {
+  const record = (id, sequence, changes = [], memoryBranches = [], fields = {}) => {
     trace.receive({ type: "trace-turn", conversation: "chat", id, record: {
-      sequence, changes, status: "complete", question: `Q-${id}`, inputContext: [], requests: [{ round: 1, at: 0, purpose: "reply" }],
-      calls: [], activity: [], timeline: [{ kind: "text", text: `A-${id}` }],
+      sequence, changes, memoryBranches, status: "complete", question: `Q-${id}`, inputContext: [], requests: [{ round: 1, at: 0, purpose: "reply" }],
+      calls: [], activity: [], timeline: [{ kind: "text", text: `A-${id}` }], ...fields,
     } });
     flush();
   };
-  return { get, list, sent, flush, update, record };
+  return { get, list, sent, flush, update, record, trace };
 }
 
 const buttons = list => list.children.map(row => row.firstElementChild);
@@ -117,4 +117,109 @@ test("prepending history preserves an expanded event and Previous navigates into
   assert.match(preceding.getAttribute("aria-label"), /A-one/);
   assert.equal(preceding.getAttribute("aria-expanded"), "true");
   assert.equal(detail.parentElement, preceding.parentElement);
+});
+
+test("a hidden review invalidates only its parent and its system branch expands to the recorded details", () => {
+  const { get, list, sent, flush, update, record, trace } = fixture();
+  const ids = ["older", "parent"];
+  update(ids);
+  get("view-trace").click();
+  flush();
+  record("older", 1);
+  record("parent", 2);
+  update(ids, "review");
+  const invalidate = () => trace.receive({ type: "trace-update", conversation: "chat", turn: "parent" });
+  invalidate();
+  invalidate();
+  flush();
+  const branch = { id: "review", modelLabel: "Memory model", request: "Injected instructions", answer: "", status: "running", outcome: "unchanged" };
+  record("parent", 2, [], [branch]);
+  get("view-chat").click();
+  update(ids);
+  update(ids);
+  assert.deepEqual(sent.map(message => message.id), [...ids, "parent"]);
+  get("view-trace").click();
+  flush();
+  record("parent", 2, [], [{ ...branch, status: "failed", error: "Write failed", answer: "Review answer" }]);
+  assert.deepEqual(sent.map(message => message.id), [...ids, "parent", "parent"]);
+  assert.match(labels(list).at(-4), /A-parent/);
+  const [request, reply, notice] = buttons(list).slice(-3);
+  assert.deepEqual(selectedBlocks(notice), ["Write failed"]);
+  assert.match(request.getAttribute("aria-label"), /category.context.*memory.request.*Memory model.*status.failed.*memory.unchanged.*memory.partial/);
+  assert.deepEqual(selectedBlocks(request), [branch.request]);
+  assert.match(reply.getAttribute("aria-label"), /category.output.*trace.assistant/);
+  assert.deepEqual(selectedBlocks(reply), ["Review answer"]);
+  assert.equal(request.getAttribute("aria-expanded"), "false");
+});
+
+function selectedBlocks(button) {
+  button.click();
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  return button.parentElement.lastElementChild.lastElementChild.children.filter(node => node.tag === "pre").map(node => node.textContent);
+}
+
+test("review messages remain ordered, independently selectable branch events", () => {
+  const { get, list, flush, update, record, trace } = fixture();
+  update(["parent"]);
+  get("view-trace").click();
+  flush();
+  const review = { id: "review", request: "Review this", status: "complete", outcome: "retained", answer: "Legacy answer" };
+  record("parent", 1, [], [{ ...review, messages: [
+    { role: "assistant", content: "", calls: [{ name: "read_file", arguments: "{}" }] },
+    { role: "tool", name: "read_file", content: "File contents" },
+    { role: "context", content: "Extra context" },
+    { role: "assistant", content: "Finished" },
+  ] }]);
+  const branch = buttons(list).slice(3);
+  assert.deepEqual(branch.map(button => button.parentElement.dataset.category), ["context", "tool", "tool", "context", "output"]);
+  assert.ok(branch.every(button => button.parentElement.attributes.has("data-memory-branch")));
+  assert.match(branch[2].getAttribute("aria-label"), /read_file/);
+  assert.deepEqual(branch.map(selectedBlocks), [[review.request], ["{}"], ["File contents"], ["Extra context"], ["Finished"]]);
+  assert.equal(get("trace-stats").children[2].firstElementChild.textContent, "0");
+
+  trace.receive({ type: "trace-update", conversation: "chat", turn: "parent" });
+  flush();
+  record("parent", 1, [], [{ ...review, messages: [] }]);
+  assert.equal(buttons(list).length, 5);
+  assert.deepEqual(selectedBlocks(buttons(list).at(-1)), [review.answer]);
+});
+
+test("full reviews replay the main projection once, before legacy evidence and after all parent activity", () => {
+  const { get, list, sent, flush, update, record, trace } = fixture();
+  update(["parent"]);
+  get("view-trace").click();
+  flush();
+  const run = {
+    sequence: 1, question: "Inspect", status: "failed", error: "Stopped",
+    changes: [{ source: "system", content: "Rules", kind: "initial" }],
+    inputContext: [{ source: "memory", content: "Context" }],
+    requests: [{ round: 1, at: 0, purpose: "reply", inputSystem: "System", injected: [{ source: "editor", content: "Editor" }] }],
+    calls: [{ round: 1, id: "main", duration: 10, detailed: true, hasPayload: true, status: "complete" },
+      { round: 2, id: "old", duration: 20, detailed: true, hasPayload: false, status: "failed", error: "Call failed" }],
+    activity: [{ name: "inspect", status: "complete", request: { arguments: '{"path":"a"}' }, output: "Result" }],
+    timeline: [{ kind: "reasoning", text: "Think" }, { kind: "text", text: "Reply" }, { kind: "tool", index: 0 }],
+  };
+  const full = { id: "full", status: "failed", outcome: "retained", record: { ...run,
+    calls: run.calls.map(call => ({ ...call, id: `review-${call.id}` })) }, messages: [{ role: "assistant", content: "Ignored" }] };
+  record("parent", 1, [], [full, { id: "partial", status: "complete", outcome: "unchanged", request: "Legacy" }], run);
+  const all = buttons(list);
+  const main = all.filter(button => !button.parentElement.attributes.has("data-memory-branch"));
+  const child = all.slice(main.length, -1);
+  assert.equal(main.length, 11);
+  assert.deepEqual(main, all.slice(0, main.length));
+  assert.equal(child.length, main.length);
+  assert.equal(new Set(all.map(button => button.dataset.key)).size, all.length);
+  assert.match(labels(list).at(-1), /memory.partial/);
+  for (let i = 0; i < main.length; i++) {
+    if (i === 1) assert.match(child[i].getAttribute("aria-label"), /category.context.*memory.request/);
+    else assert.equal(child[i].getAttribute("aria-label"), main[i].getAttribute("aria-label"));
+    assert.deepEqual(selectedBlocks(child[i]), selectedBlocks(main[i]));
+  }
+  assert.deepEqual(selectedBlocks(child[8]), ['{\n  "path": "a"\n}', "Result"]);
+  assert.deepEqual(sent.filter(message => message.type === "trace-call").map(message => message.id), ["review-main", "main"]);
+  child[5].click();
+  trace.receive({ type: "trace-call", conversation: "chat", id: "review-main", record: { payload: { response: "Wire response" } } });
+  flush();
+  assert.equal(child[5].parentElement.lastElementChild.lastElementChild.lastElementChild.textContent, "Wire response");
+  assert.deepEqual(get("trace-stats").children.map(stat => stat.firstElementChild.textContent), ["23", "4", "2"]);
 });

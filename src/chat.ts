@@ -2,6 +2,8 @@ import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { modelProfile, userStop } from "./agent/lifecycle";
+import { memoryDecisionProtocol } from "./agent/memory-update-prompt";
+import { memoryTools } from "./agent/memory-tools";
 import { activeFolder, agentPrompt, editorContext } from "./agent/prompt";
 import { addUsage, runAgent, type AgentRequest, type AgentTrace, type SummaryCache } from "./agent/run";
 import { defaultSubagentConcurrency, SubagentQueue } from "./agent/subagent-queue";
@@ -11,7 +13,7 @@ import { conversationReader, memoryInstructions, workspaceMemory, workspacePromp
 import { discoverWorkspaceSkills, workspaceSkillContext, workspaceSkillInstructions } from "./agent/workspace-skills";
 import { previewContext, requireContext, turnInput, type ContextUsage } from "./context";
 import { language, t } from "./i18n";
-import { asObject } from "./models";
+import { asObject, type Model } from "./models";
 import { providerTimeouts, type ModelManager } from "./model-manager";
 import type { ContextMessage, ToolDefinition } from "./provider-tools";
 import type { Usage } from "./provider";
@@ -21,6 +23,8 @@ import type { SettingsPanel } from "./settings-panel";
 import { builtinCommands, commandCatalog, expandCommand, slashInvocation } from "./slash-commands";
 import { promptReferences, promptText, type Attachment, type ChatReference, type Store, type Turn, type TurnTarget } from "./store";
 import { assembleTurnContext, sessionContextMessages, type SessionInput } from "./trace-input";
+
+type MemoryReview = { turn: string; folder: vscode.WorkspaceFolder; model: Model; sessionInput: SessionInput };
 
 const pageSize = 20;
 
@@ -39,7 +43,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private active?: AbortController;
   private attachment?: Attachment;
   private pendingReferences: string[] = [];
-  private edit?: { target: TurnTarget; attachment?: Attachment };
+  private edit?: { target: TurnTarget; older: boolean; attachment?: Attachment };
   private activeTurn?: string;
   private activeContext?: ContextUsage;
   private contextVersion = 0;
@@ -319,6 +323,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       id: tab.conversation, title: titles.get(tab.conversation) ?? t("chat.tab.untitled"), busy: tab.busy,
     }));
     const models = this.store.models().map(({ id, label }) => ({ id, label }));
+    const turns = current ? this.store.turns(current.id, this.limit) : [];
     this.post({
       type: "state", models, tabs, autoApprove: this.autoApproveTerminal(),
       immediateCommands: builtinCommands.filter(item => item.immediate).map(item => item.name), overflow: this.overflow(), selected: this.models.selected("chat")?.id,
@@ -326,9 +331,9 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       images: this.attachment?.images, attachment: this.attachment?.label,
       referenceTokens: this.attachment?.references?.map(ref => ref.token) ?? [], pendingReferences: this.pendingReferences,
       activeTurn: this.activeTurn, contextUsage: this.activeContext, draft,
-      editing: this.edit?.target.id,
+      editing: this.edit?.target.id, physicalHead: turns.length ? this.store.headTurnId(this.conversation) : undefined,
       hasEarlier: current ? this.store.turnCount(current.id) > this.limit : false,
-      turns: current ? this.store.turns(current.id, this.limit) : [],
+      turns,
     });
   }
 
@@ -617,8 +622,9 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       case "edit": case "rewind": {
         if (this.edit || message.conversation !== this.conversation || typeof message.id !== "string" || typeof message.head !== "string") break;
         const target = { id: message.id, head: message.head };
-        if (message.type === "edit") this.editTurn(target);
-        else await this.rewind(target, message.hasDraft === true);
+        const older = target.id !== this.store.turns(this.conversation, 1)[0]?.id;
+        if (message.type === "edit") this.editTurn(target, older);
+        else await this.rewind(target, older, message.hasDraft === true);
         break;
       }
       case "cancel-edit": if (this.edit) {
@@ -659,6 +665,10 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       } catch {
         continue;
       }
+      if (relative.toLowerCase().endsWith(".vsix")) {
+        await vscode.commands.executeCommand("revealInExplorer", uri);
+        return;
+      }
       const document = await vscode.workspace.openTextDocument(uri);
       const firstLine = Math.min(start, document.lineCount) - 1;
       const lastLine = Math.min(end, document.lineCount) - 1;
@@ -670,21 +680,19 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     throw new Error(`File not found in this workspace: ${path}`);
   }
 
-  private editTurn(target: TurnTarget) {
-    const turns = this.store.turns(this.conversation);
-    const turn = turns.find(item => item.id === target.id);
-    if (!turn || turns.at(-1)?.id !== target.head) {
+  private editTurn(target: TurnTarget, older: boolean) {
+    const turn = this.store.turns(this.conversation).find(item => item.id === target.id);
+    if (!turn || this.store.headTurnId(this.conversation) !== target.head) {
       this.refresh();
       throw new Error(t("ext.chat.error.changed"));
     }
-    this.edit = { target, attachment: this.attachment };
+    this.edit = { target, older, attachment: this.attachment };
     this.attachment = turn.attachment;
     this.refresh(false, turn.question);
   }
 
-  private async rewind(target: TurnTarget, hasDraft: boolean) {
+  private async rewind(target: TurnTarget, older: boolean, hasDraft: boolean) {
     const conversation = this.conversation;
-    const older = target.id !== target.head;
     const action = t(older ? "ext.chat.rewind.rewind" : "ext.chat.rewind.withdraw");
     if (older || hasDraft) {
       const detail = [older && t("ext.chat.rewind.detail.older"),
@@ -755,7 +763,15 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     this.refresh();
   }
 
-  private async requestPrompts(question: string, attachment: Attachment | undefined, folder?: vscode.WorkspaceFolder) {
+  private async requestPrompts(question: string, attachment: Attachment | undefined, folder?: vscode.WorkspaceFolder, parentInput?: SessionInput) {
+    if (parentInput) {
+      if (!folder || !vscode.workspace.isTrusted) throw new Error(t("ext.chat.error.trusted"));
+      const prompts = await this.prompts.get(folder);
+      return { question: [question, prompts.memoryUpdate, memoryDecisionProtocol].join("\n\n"),
+        sessionInput: parentInput, baseSystem: parentInput.system, inputContext: [], memoryFolder: undefined,
+        definitions: prompts.tools, workspaceDefinitions: prompts.tools, chatIds: new Set<string>(), skills: [], skillInput: undefined,
+        summaryPrompt: prompts.summary };
+    }
     const workspace = folder && vscode.workspace.isTrusted ? folder : undefined;
     const [prompts, catalog, expanded] = await Promise.all([
       workspace && this.prompts.get(workspace),
@@ -808,7 +824,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       properties: { ...properties, id: { ...asObject(properties.id), enum: [...chatIds] } },
     } };
     const definitions = chatIds.size ? [...workspaceDefinitions ?? [], reader] : workspaceDefinitions;
-    return { sessionInput, baseSystem, inputContext, memoryFolder, definitions, workspaceDefinitions, chatIds, skills, skillInput, summaryPrompt: prompts?.summary };
+    return { question, sessionInput, baseSystem, inputContext, memoryFolder, definitions, workspaceDefinitions, chatIds, skills, skillInput, summaryPrompt: prompts?.summary };
   }
 
   private async updateContext(request: number, question: string) {
@@ -832,8 +848,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     }
   }
 
-  private async send(raw: string) {
-    const question = raw;
+  private async send(question: string, memory?: MemoryReview): Promise<void> {
     const invocation = slashInvocation(question);
     const builtin = builtinCommands.find(command => command.name === invocation?.name);
     if (builtin && invocation?.args) throw new Error(t("ext.chat.error.commandArgs", { name: builtin.name }));
@@ -858,19 +873,20 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       throw new Error(t("ext.chat.error.summarizeEmpty"));
     }
     if (!question.trim() && !this.attachment?.images?.length) throw new Error(t("ext.chat.error.empty"));
-    const model = this.models.selected("chat");
+    const model = memory?.model ?? this.models.selected("chat");
     if (!model) throw new Error(t("ext.chat.error.noModel"));
     const references = this.attachment?.references?.filter(ref => question.includes(ref.token));
-    const attachment: Attachment | undefined = (references?.length || this.attachment?.images?.length) ? { ...this.attachment, references }
+    const attachment: Attachment | undefined = memory ? undefined : (references?.length || this.attachment?.images?.length) ? { ...this.attachment, references }
       : this.attachment?.label ? { label: this.attachment.label, text: this.attachment.text } : undefined;
-    const edit = this.edit?.target;
-    const folder = activeFolder();
+    const edit = memory ? undefined : this.edit?.target;
+    const folder = memory?.folder ?? activeFolder();
     const conversation = this.conversation;
     const abort = new AbortController();
     this.active = abort;
     this.busy = true;
     this.refresh();
     let turn: string | undefined;
+    let followUp: MemoryReview | undefined;
     let answer = "";
     let usage: Usage = {};
     let trace: AgentTrace | undefined;
@@ -890,31 +906,32 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       }
       return true;
     };
+    const invalidateTrace = () => this.post({ type: "trace-update", conversation, turn: memory?.turn ?? turn });
     const flush = () => {
       flushTimer = undefined;
       lastPosted = Date.now();
       if (!abort.signal.aborted) this.post({ type: "text", turn, timeline });
     };
     try {
-      if (edit && edit.id !== edit.head) {
+      if (edit && this.edit?.older) {
         const action = t("ext.chat.resend.button");
         if (await vscode.window.showWarningMessage(t("ext.chat.resend.title"), {
           modal: true, detail: t("ext.chat.resend.detail"),
         }, action) !== action) return;
       }
-      const [{ sessionInput, baseSystem, inputContext, memoryFolder, definitions, workspaceDefinitions, chatIds, skills, skillInput, summaryPrompt }, secret] = await Promise.all([
-        this.requestPrompts(question, attachment, folder), this.models.secret(model),
+      const [{ question: input, sessionInput, baseSystem, inputContext, memoryFolder, definitions, workspaceDefinitions, chatIds, skills, skillInput, summaryPrompt }, secret] = await Promise.all([
+        this.requestPrompts(question, attachment, folder, memory?.sessionInput), this.models.secret(model),
       ]);
       abort.signal.throwIfAborted();
       const requests: NonNullable<AgentTrace["requests"]> = [];
       let agent: AgentTrace = {
-        input: question, inputContext: summarizeNow ? [] : inputContext,
+        input, inputContext: summarizeNow ? [] : inputContext,
         memoryFolder: summarizeNow ? undefined : memoryFolder, summaryOnly: summarizeNow || undefined,
         messages: [], activity: [], timeline, requests,
       };
       const onRequest = (request: AgentRequest, subagent?: string) => {
         requests.push({ ...request, at: timeline.length, subagent });
-        if (save("running")) this.post({ type: "trace-update", conversation, turn });
+        if (save("running")) invalidateTrace();
         abort.signal.throwIfAborted();
       };
       const appendPart = (kind: "text" | "reasoning", delta: string) => {
@@ -925,8 +942,9 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         if (now - lastCheckpoint >= 300) {
           lastCheckpoint = now;
           if (!save("running")) return;
+          if (memory) invalidateTrace();
         }
-        if (flushTimer) return;
+        if (memory || flushTimer) return; // Branch output belongs to the trace, not the chat stream.
         const delay = 45 - (now - lastPosted);
         if (delay <= 0) flush();
         else flushTimer = setTimeout(flush, delay).unref();
@@ -935,13 +953,16 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         const log = this.models.callLog("chat", turn);
         return { ...log, save: (...args: Parameters<typeof log.save>) => {
           log.save(...args);
-          this.post({ type: "trace-update", conversation, turn });
+          invalidateTrace();
         } };
       };
       const onActivity = () => {
         abort.signal.throwIfAborted();
         while (recordedTools < agent.activity.length) timeline.push({ kind: "tool", index: recordedTools++ });
-        if (save("running")) this.post({ type: "activity", turn, activity: agent.activity, timeline });
+        if (save("running")) {
+          if (memory) invalidateTrace();
+          else this.post({ type: "activity", turn, activity: agent.activity, timeline });
+        }
         abort.signal.throwIfAborted();
       };
       const shared = {
@@ -990,7 +1011,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           return { text: `[${name} · ${selected.label}]\n${result.text || "(No text returned.)"}` };
         })) : undefined;
       const workspaceTools = tools;
-      const agentTools: Parameters<typeof runAgent>[5] = chatIds.size && definitions ? {
+      const agentTools: Parameters<typeof runAgent>[5] = memory && workspaceTools ? memoryTools(workspaceTools, memory.folder) : chatIds.size && definitions ? {
         definitions,
         get hasBackground() { return workspaceTools?.hasBackground ?? false; },
         collectBackground: () => workspaceTools?.collectBackground() ?? Promise.resolve([]),
@@ -1010,23 +1031,23 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         },
       } : workspaceTools;
       abort.signal.throwIfAborted();
-      const startedTurn = this.store.beginTurn(this.workspace, conversation, question, attachment, model, {
-        trace: agent, sessionInput, replace: edit, includeTools: Boolean(agentTools),
+      const startedTurn = this.store.beginTurn(this.workspace, conversation, input, attachment, model, {
+        trace: agent, sessionInput, replace: edit, memorySource: memory?.turn, includeTools: Boolean(agentTools),
         validateInput: summarizeNow ? undefined : (context, system, sessionContext) =>
-          requireContext(turnInput(question, attachment?.images, context), system ?? "", model.contextWindow, agentTools?.definitions, sessionContext),
+          requireContext(turnInput(input, attachment?.images, context), system ?? "", model.contextWindow, agentTools?.definitions, sessionContext),
       });
       agent = startedTurn.trace ?? agent;
       trace = agent;
       turn = startedTurn.id;
       this.activeTurn = turn;
-      this.attachment = this.edit?.attachment;
+      if (!memory) this.attachment = this.edit?.attachment;
       this.edit = undefined;
-      this.refresh(true);
+      this.refresh(!memory);
       this.owner?.saveTabs();
       const result = await runAgent(model, secret, startedTurn.history, startedTurn.inputSystem ?? "", agent, agentTools, {
         ...shared, sessionId: conversation, summarizeNow, images: attachment?.images,
         inputContext: startedTurn.inputContext, sessionContext: startedTurn.sessionContext,
-        summaryCache: this.summaryCache, onCache: cache => { this.summaryCache = cache; },
+        summaryCache: memory ? undefined : this.summaryCache, onCache: cache => { if (!memory) this.summaryCache = cache; },
         onSummary: () => {
           omitted = t("ext.chat.summarized");
           this.post({ type: "notice", text: omitted });
@@ -1055,6 +1076,14 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       const stop = result.stopReason === "length" ? t("ext.chat.stop.length")
         : result.stopReason === "incomplete" ? t("ext.chat.stop.incomplete") : undefined;
       const saved = save("complete", [deliveryNote, omitted, stop].filter(Boolean).join(" ") || undefined);
+      if (saved && turn && !stop && !this.disposed && !abort.signal.aborted) {
+        if (memory) {
+          this.store.discardMemoryTurn(conversation, turn, memory.turn);
+        } else if (!summarizeNow && folder && workspaceTools && vscode.workspace.isTrusted
+          && vscode.workspace.workspaceFolders?.some(item => item.uri.toString() === folder.uri.toString())) {
+          followUp = { turn, folder, model, sessionInput };
+        }
+      }
       if (!saved) this.notice(new Error(t("ext.chat.error.changedWindow")));
       else if (omitted) this.post({ type: "notice", text: "" });
     } catch (error) {
@@ -1072,7 +1101,10 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       this.activeTurn = undefined;
       this.activeContext = undefined;
       this.busy = false;
-      (this.owner ?? this).refreshAll();
+      if (!followUp) (this.owner ?? this).refreshAll();
+      if (memory && turn) invalidateTrace(); // Also refresh the parent after the no-op child row was removed.
     }
+    // Hand off before yielding the composer; a memory review never schedules another review.
+    if (followUp) await this.send(t("ext.chat.memory.request"), followUp);
   }
 }

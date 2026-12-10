@@ -96,6 +96,7 @@
         const entry = entries.get(id);
         if (entry.needRecord && !entry.pending) {
           entry.pending = entry.status;
+          entry.pendingActive = state.activeTurn;
           entry.needRecord = false;
           send("trace-turn", { id });
         }
@@ -161,7 +162,7 @@
     function sameDetail(a, b) {
       return a === b || (a.key === b.key && a.description === b.description
         && a.call?.id === b.call?.id && a.call?.detailed === b.call?.detailed
-        && a.sections?.length === b.sections?.length
+        && a.call?.hasPayload === b.call?.hasPayload && a.sections?.length === b.sections?.length
         && (a.sections ?? []).every((part, i) => part.length === b.sections[i].length
           && part.every((value, j) => value === b.sections[i][j])));
     }
@@ -172,7 +173,7 @@
       previous.disabled = !row.node.previousElementSibling;
       next.disabled = !row.node.nextElementSibling;
       const { description, sections, call } = row.item;
-      if (call?.detailed && !row.payload && !pendingCalls.has(call.id)) {
+      if (call?.detailed && call.hasPayload !== false && !row.payload && !pendingCalls.has(call.id)) {
         pendingCalls.set(call.id, row);
         send("trace-call", { id: call.id });
       }
@@ -184,6 +185,8 @@
       if (!call) return;
       if (!call.detailed) {
         detailBody.append(element("p", "trace-note", t("settings.calls.needDetailed")));
+      } else if (call.hasPayload === false) {
+        detailBody.append(element("p", "trace-note", t("settings.calls.noContent")));
       } else if (!row.payload) {
         detailBody.append(element("p", "trace-note", t("chat.trace.loading")));
       } else {
@@ -257,12 +260,14 @@
 
     function updateRow(row, item) {
       const prior = row.item;
-      if (prior?.call?.id !== item.call?.id) row.payload = undefined;
+      if (prior?.call?.id !== item.call?.id || prior?.call?.hasPayload !== item.call?.hasPayload) row.payload = undefined;
       row.item = item;
       const flag = item.flags?.join(" · ") ?? "";
       if (prior && prior.kind === item.kind && prior.title === item.title && prior.meta === item.meta
-        && prior.status === item.status && prior.unplaced === item.unplaced && row.flag.textContent === flag) return;
+        && prior.branch === item.branch && prior.status === item.status && prior.unplaced === item.unplaced && row.flag.textContent === flag) return;
       const category = ["text", "reasoning", "notice"].includes(item.kind) ? "output" : item.kind;
+      row.node.toggleAttribute("data-memory-branch", Boolean(item.branch));
+      row.node.toggleAttribute("data-branch-start", item.branch === "start");
       setText(row.category, t(`chat.trace.category.${category}`));
       setText(row.title, item.title);
       setText(row.meta, item.meta ?? "");
@@ -279,8 +284,18 @@
     }
 
     function reconcile(entry, before) {
-      const items = turnItems(entry);
-      for (const item of items) item.key = `${entry.id}:${item.key}`;
+      const items = recordItems(entry);
+      for (const item of items) item.key = JSON.stringify([entry.id, item.key]);
+      for (const branch of entry.record.memoryBranches ?? []) {
+        const status = branch.status === "running" && branch.id !== state.activeTurn ? "interrupted" : branch.status;
+        const child = { record: branch.record, model: branch.modelLabel, status };
+        const events = branch.record ? recordItems(child, branch) : archivedItems(child, branch);
+        events.forEach((item, index) => {
+          item.key = JSON.stringify([entry.id, branch.id, item.key]);
+          item.branch = index === 0 ? "start" : "continued";
+          items.push(item);
+        });
+      }
       const keys = new Set(items.map(item => item.key));
       for (const item of entry.items) if (!keys.has(item.key)) removeRow(item.key);
       entry.items = items;
@@ -296,7 +311,7 @@
         if (!row.node.parentElement || row.node.nextElementSibling !== before) list.insertBefore(row.node, before);
         before = row.node;
         if (item.kind === "request") entry.requests++;
-        if (item.kind === "tool") entry.tools++;
+        if (item.execution) entry.tools++;
       }
     }
 
@@ -356,7 +371,44 @@
       return (saved.at(-1)?.text?.length ?? 0) > (live.at(-1)?.text?.length ?? 0) ? saved : live;
     }
 
-    function turnItems(entry) {
+    function questionItem(entry, branch) {
+      const { record, model, status } = entry;
+      const imageNote = record?.imageCount ? t("chat.trace.images", { count: record.imageCount }) : undefined;
+      const item = inputItem("user", branch ? "context" : "user", t(branch ? "chat.trace.memory.request" : "chat.trace.source.user"),
+        record?.question ?? branch.request, imageNote);
+      item.status = status;
+      item.meta = [branch ? t("chat.trace.memory.title") : t("chat.trace.session.turn", { sequence: record.sequence }), model,
+        status !== "complete" && t(`chat.trace.status.${status}`), branch && t(`chat.trace.memory.${branch.outcome}`), item.meta].filter(Boolean).join(" · ");
+      return item;
+    }
+
+    // Older archives have wire messages, not a model/execution timeline. A tool
+    // request in an assistant message does not establish that the tool ran.
+    function archivedItems(entry, branch) {
+      const question = questionItem(entry, branch);
+      question.flags = [t("chat.trace.memory.partial")];
+      const items = [question];
+      let savedText = false;
+      for (const [index, message] of (branch.messages ?? []).entries()) {
+        const { role, content, name, calls } = message;
+        if (role === "assistant") {
+          if (content) {
+            savedText = true;
+            items.push(inputItem(`message-${index}`, "text", t("chat.trace.assistant"), content));
+          }
+          for (const [i, call] of (calls ?? []).entries()) {
+            items.push(inputItem(`message-${index}-call-${i}`, "tool", t("chat.trace.memory.savedCall"), call.arguments, call.name));
+          }
+        } else {
+          items.push(inputItem(`message-${index}`, role, t(`chat.trace.memory.${role}`), content, name));
+        }
+      }
+      if (!savedText && branch.answer) items.push(inputItem("answer", "text", t("chat.trace.assistant"), branch.answer));
+      if (branch.error) items.push(inputItem("notice", "notice", t("chat.trace.notice"), branch.error));
+      return items;
+    }
+
+    function recordItems(entry, branch) {
       const record = entry.record;
       const running = record.status === "running" && entry.status === "running";
       const recordedTimeline = latestTimeline(record.timeline, running && entry.liveTimeline);
@@ -372,12 +424,7 @@
         description: t("chat.trace.session.snapshots"),
         sections: content == null ? [] : [[t("chat.trace.session.content"), content, false, true]],
       }));
-      const imageNote = record.imageCount ? t("chat.trace.images", { count: record.imageCount }) : undefined;
-      const user = inputItem("user", "user", t("chat.trace.source.user"), record.question, imageNote);
-      user.status = entry.status;
-      user.meta = [t("chat.trace.session.turn", { sequence: record.sequence }), entry.model,
-        entry.status !== "complete" && t(`chat.trace.status.${entry.status}`), user.meta].filter(Boolean).join(" · ");
-      items.push(user);
+      items.push(questionItem(entry, branch));
       addContexts(items, "turn", record.inputContext);
       if (record.inputContext === undefined && record.input !== undefined && record.input !== record.question) {
         items.push(inputItem("legacy-input", "context", t("chat.trace.source.legacy"), record.input, t("chat.trace.legacyInput")));
@@ -405,7 +452,7 @@
           const tool = activity[part.index];
           if (!tool) continue;
           const status = tool.status !== "running" || running ? tool.status : "interrupted";
-          items.push({ key: `tool-${part.index}`, kind: "tool", title: tool.name, status,
+          items.push({ key: `tool-${part.index}`, kind: "tool", execution: true, title: tool.name, status,
             meta: [t(`chat.tool.status.${status}`), preview(tool.title)].filter(Boolean).join(" · "),
             sections: [
               [t("chat.tool.request"), tool.request?.arguments, false, false, true],
@@ -451,6 +498,8 @@
         list.replaceChildren();
         panel.scrollTop = 0;
       }
+      const departed = state?.conversation === incoming.conversation && state.activeTurn !== incoming.activeTurn
+        ? state.activeTurn : undefined;
       state = incoming;
       const ids = new Set();
       for (const turn of state.turns) {
@@ -465,6 +514,12 @@
           entry.status = status;
           entry.needRecord = true;
           entry.liveActivity = entry.liveTimeline = undefined;
+        }
+        // A review finishes without changing its parent turn's own status.
+        if (departed && (entry.review === departed || entry.record?.memoryBranches?.some(
+          branch => branch.id === departed && branch.status === "running"))) {
+          entry.needRecord = true;
+          entry.review = undefined;
         }
         entry.model = turn.modelLabel;
       }
@@ -494,6 +549,7 @@
       if (data.type === "trace-update") {
         const entry = entries.get(data.turn);
         if (!entry) return;
+        if (state.activeTurn && !entries.has(state.activeTurn)) entry.review = state.activeTurn;
         entry.needRecord = true;
       } else if (data.type === "trace-turn") {
         const entry = entries.get(data.id);
@@ -504,6 +560,9 @@
           if (data.record) {
             entry.record = data.record;
             entry.redraw = true;
+            const review = data.record.memoryBranches?.find(branch => branch.id === entry.pendingActive);
+            if (review && review.status !== "running") entry.review = undefined;
+            if (review?.status === "running" && entry.pendingActive !== state.activeTurn) entry.needRecord = true;
           }
         }
         entry.pending = undefined;

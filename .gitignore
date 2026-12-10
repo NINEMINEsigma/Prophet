@@ -5,3 +5,4 @@ dist/
 *.sqlite*
 .vscode-test/
 .prophet-test/
+quick_test/

@@ -58,6 +58,269 @@ test("chat history, preferences, checkpoints and usage survive restart and backu
   }
 });
 
+test("discard removes only a completed unchanged memory head and preserves usage", () => {
+  const store = new Store(":memory:");
+  const unchanged = "PROPHET_MEMORY_UNCHANGED";
+  const trace = { input: "Review", messages: [], activity: [] };
+  const begin = options => store.beginTurn("workspace", "session", "Review", undefined, model, options);
+  try {
+    const source = begin({ trace: { ...trace, memorySource: "forged" } }).id;
+    store.checkpoint(source, unchanged, {}, 1, "complete", undefined, { ...trace, memorySource: "forged" });
+    assert.equal(store.discardMemoryTurn("session", source, "forged"), false);
+    const memory = begin({ memorySource: source, trace });
+    assert.equal(memory.trace.memorySource, source);
+    store.recordModelCall("chat", { id: "source-call" }, undefined, source);
+    store.recordModelCall("chat", { id: "review-call" }, undefined, memory.id);
+    store.checkpoint(memory.id, unchanged, {}, 1, "running");
+    assert.equal(store.discardMemoryTurn("session", memory.id, source), false);
+    store.checkpoint(memory.id, unchanged, { output: 5 }, 10, "complete", undefined, trace);
+    const usage = store.usage();
+    assert.equal(store.discardMemoryTurn("other", memory.id, source), false);
+    assert.equal(store.discardMemoryTurn("session", memory.id, "wrong"), false);
+    assert.equal(store.discardMemoryTurn("session", memory.id, source), true);
+    assert.equal(store.discardMemoryTurn("session", memory.id, source), false);
+    assert.deepEqual(store.turns("session").map(turn => turn.id), [source]);
+    assert.deepEqual(store.usage(), usage);
+    assert.equal(store.modelCall("review-call"), undefined);
+    assert.ok(store.modelCall("source-call", "session"));
+  } finally {
+    store.close();
+  }
+});
+
+test("only a clean final memory decision can discard a review with tool activity", () => {
+  const store = new Store(":memory:");
+  try {
+    const content = "PROPHET_MEMORY_UNCHANGED";
+    for (const [name, status, discard] of [["read_file", "complete", true], ["create_file", "complete", false], ["read_file", "failed", false]]) {
+      const head = store.beginTurn("workspace", "session", "Question", undefined, model).id;
+      store.checkpoint(head, "Answer", {}, 1, "complete");
+      const review = store.beginTurn("workspace", "session", "Review", undefined, model, { memorySource: head });
+      store.checkpoint(review.id, `Checking the notes.\n\n${content}`, {}, 1, "complete", undefined, {
+        input: "Review", messages: [{ role: "assistant", content }], activity: [{ name, status }],
+      });
+      assert.equal(store.discardMemoryTurn("session", review.id, head), discard);
+      assert.equal(store.turnTrace("session", head).memoryBranches[0].outcome, discard ? "unchanged" : "retained");
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test("a confirmed no-op after a corrected memory read leaves only the parent and its trace branch", () => {
+  const store = new Store(":memory:");
+  try {
+    const parent = store.beginTurn("workspace", "session", "Installed", undefined, model).id;
+    store.checkpoint(parent, "OK", {}, 1, "complete");
+    const review = store.beginTurn("workspace", "session", "Review", undefined, model, { memorySource: parent }).id;
+    const content = "PROPHET_MEMORY_UNCHANGED";
+    const requests = [{ round: 1, purpose: "reply", at: 123, inputUser: "Review" }];
+    const timeline = [{ kind: "tool", index: 0 }, { kind: "tool", index: 1 }, { kind: "text", text: content }];
+    const activity = ["failed", "complete"].map(status => ({ name: "read_file", status }));
+    store.checkpoint(review, content, {}, 1, "complete", undefined, {
+      input: "Review", messages: [{ role: "assistant", content }], activity, requests, timeline,
+    });
+    assert.equal(store.discardMemoryTurn("session", review, parent), true);
+    assert.equal(store.headTurnId("session"), parent);
+    const [branch] = store.turnTrace("session", parent).memoryBranches;
+    assert.equal(branch.outcome, "unchanged");
+    assert.deepEqual(branch.record.requests, requests);
+    assert.deepEqual(branch.record.timeline, timeline);
+    assert.deepEqual(branch.record.activity, activity);
+  } finally {
+    store.close();
+  }
+});
+
+test("discard leaves changed memory and later conversation turns intact", () => {
+  const store = new Store(":memory:");
+  const begin = memorySource => store.beginTurn("workspace", "session", "Review", undefined, model, { memorySource }).id;
+  try {
+    const source = begin();
+    store.checkpoint(source, "Done", {}, 1, "complete");
+    const changed = begin(source);
+    store.checkpoint(changed, "Updated memory", {}, 1, "complete");
+    assert.equal(store.discardMemoryTurn("session", changed, source), false);
+    const second = begin();
+    store.checkpoint(second, "Also done", {}, 1, "complete");
+    const unchanged = begin(second);
+    store.checkpoint(unchanged, "PROPHET_MEMORY_UNCHANGED", {}, 1, "complete");
+    const later = begin();
+    assert.equal(store.discardMemoryTurn("session", unchanged, second), false);
+    assert.deepEqual(store.turns("session").map(turn => turn.id), [source, second, later]);
+    assert.equal(store.turnTrace("session", second).memoryBranches[0].outcome, "retained");
+  } finally {
+    store.close();
+  }
+});
+
+test("a discarded review survives restart and is removed with its parent", () => {
+  const directory = mkdtempSync(join(tmpdir(), "prophet-branches-"));
+  const file = join(directory, "session.sqlite");
+  let store = new Store(file);
+  const db = new DatabaseSync(file);
+  try {
+    const parent = store.beginTurn("ws", "chat", "Task", undefined, model).id;
+    store.checkpoint(parent, "Done", {}, 1, "complete");
+    const review = store.beginTurn("ws", "chat", "Review", undefined, model, { memorySource: parent }).id;
+    const decision = "PROPHET_MEMORY_UNCHANGED";
+    const answer = `Checking notes.\n\n${decision}`;
+    const calls = [{ name: "read_file", arguments: '{"path":"notes"}' }, { name: "list_files", arguments: "{}" }];
+    const messages = [
+      { role: "assistant", content: "Checking notes.", calls },
+      { role: "tool", content: "files", name: "list_files" },
+      { role: "context", content: "Updated context" },
+      { role: "tool", content: "notes", name: "read_file" },
+      { role: "tool", content: "unknown tool" },
+      { role: "assistant", content: decision },
+    ];
+    store.checkpoint(review, answer, {}, 2, "complete", undefined, { input: "Review", activity: [], messages: [
+      { role: "user", content: "Review" },
+      { ...messages[0], replay: { protocol: "openai-chat", reasoning: "private" }, calls: calls.map((call, i) => ({ ...call, id: `call-${i}` })) },
+      { role: "tool", content: "files", callId: "call-1" },
+      { ...messages[2], source: "ide" },
+      { role: "tool", content: "notes", callId: "call-0" },
+      { role: "tool", content: "unknown tool", callId: "unknown", error: true },
+      messages[5],
+    ] });
+    const payload = { response: "detail only" };
+    store.recordModelCall("chat", { id: "logged" }, payload, review);
+    store.recordModelCall("chat", { id: "summary" }, undefined, review);
+    const record = store.turnTrace("chat", parent).memoryBranches[0].record;
+    assert.deepEqual(record.calls.map(c => [c.id, c.hasPayload]), [["logged", true], ["summary", false]]);
+    assert.ok(!JSON.stringify(record).includes(payload.response));
+    assert.equal(record.timeline, undefined);
+    assert.deepEqual(record.requests, []);
+    const expected = { id: review, status: "complete", request: "Review", answer, messages, modelLabel: model.label, record };
+    db.exec("CREATE TRIGGER block_delete BEFORE DELETE ON turns BEGIN SELECT RAISE(ABORT, 'blocked'); END");
+    assert.throws(() => store.discardMemoryTurn("chat", review, parent), /blocked/);
+    assert.deepEqual(store.turnTrace("chat", parent).memoryBranches, [{ ...expected, outcome: "retained" }]);
+    db.exec("DROP TRIGGER block_delete");
+    assert.equal(store.discardMemoryTurn("chat", review, parent), true);
+    store.close();
+    store = new Store(file);
+    assert.deepEqual(store.turnTrace("chat", parent).memoryBranches, [{ ...expected, record: JSON.parse(JSON.stringify(record)), outcome: "unchanged" }]);
+    assert.deepEqual(store.turnTrace("chat", parent).calls, []);
+    assert.deepEqual(store.modelCall("logged", "chat").payload, payload);
+    assert.equal(store.modelCall("logged", "other"), undefined);
+    assert.equal(store.modelCall("logged"), undefined);
+    store.rewind("ws", "chat", { id: parent, head: parent });
+    assert.equal(store.modelCall("logged", "chat"), undefined);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM discarded_memory_reviews").get().n, 0);
+    assert.equal(store.headTurnId("chat"), undefined);
+  } finally {
+    db.close();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("opening a v4 database exposes an existing tagged review under its parent", () => {
+  const directory = mkdtempSync(join(tmpdir(), "prophet-v4-"));
+  const file = join(directory, "session.sqlite");
+  try {
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`CREATE TABLE turns (id TEXT PRIMARY KEY, conversation TEXT, sequence INTEGER, question TEXT, attachment TEXT,
+          agent TEXT, answer TEXT, modelLabel TEXT, status TEXT, error TEXT);
+        CREATE TABLE model_call_details (sequence INTEGER PRIMARY KEY, turn TEXT, kind TEXT, summary TEXT, payload TEXT);
+        INSERT INTO turns VALUES ('first', 'chat', 1, 'Task', NULL, NULL, 'OK', 'Model', 'complete', NULL),
+          ('review', 'chat', 2, 'Review', NULL, '{"memorySource":"first","input":"Review","messages":[],"activity":[]}',
+           'Saved note', 'Model', 'complete', NULL);
+        PRAGMA user_version = 4;`);
+    } finally {
+      db.close();
+    }
+    const store = new Store(file);
+    try {
+      assert.equal(store.turnCount("chat"), 1);
+      const [{ record, ...branch }] = store.turnTrace("chat", "first").memoryBranches;
+      assert.equal(record.answer, "Saved note");
+      assert.deepEqual(branch, { id: "review", request: "Review",
+        answer: "Saved note", modelLabel: "Model", status: "complete", outcome: "retained" });
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("v5 archived reviews keep their answer without inventing messages", () => {
+  const directory = mkdtempSync(join(tmpdir(), "prophet-v5-"));
+  const file = join(directory, "session.sqlite");
+  try {
+    // Start with the existing turns schema and recreate the v5 archive layout.
+    const initial = new Store(file);
+    let parent;
+    try {
+      parent = initial.beginTurn("ws", "chat", "Task", undefined, model).id;
+    } finally {
+      initial.close();
+    }
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`DROP TABLE archived_review_payloads;
+        ALTER TABLE discarded_memory_reviews DROP COLUMN record;
+        ALTER TABLE discarded_memory_reviews DROP COLUMN messages; PRAGMA user_version = 5;`);
+      db.prepare("INSERT INTO discarded_memory_reviews VALUES ('old', ?, 'Review', 'Legacy answer', 'Model', NULL)").run(parent);
+    } finally {
+      db.close();
+    }
+    const store = new Store(file);
+    try {
+      assert.deepEqual(store.turnTrace("chat", parent).memoryBranches, [{ id: "old", status: "complete", request: "Review",
+        answer: "Legacy answer", modelLabel: "Model", outcome: "unchanged", warning: "The full review record is unavailable." }]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("reviews keep their source history without entering visible pages, assembly or subsequent history", () => {
+  const store = new Store(":memory:");
+  const begin = (input, system, options) => store.beginTurn("ws", "chat", input, undefined, model, {
+    trace: { input, messages: [], activity: [] }, sessionInput: { system, skill_catalog: null, subagents: null }, ...options,
+  });
+  try {
+    const first = begin("Earlier", "System");
+    store.checkpoint(first.id, "One", {}, 1, "complete");
+    const parent = begin("Task", "System");
+    store.checkpoint(parent.id, "Two", {}, 1, "complete");
+    const review = begin("Review", "System", { memorySource: parent.id });
+    assert.deepEqual(review.history.map(m => m.content), ["Earlier", "One", "Task", "Two"]);
+    assert.equal(store.headTurnId("chat"), review.id);
+    const [{ record, ...branch }] = store.turnTrace("chat", parent.id).memoryBranches;
+    assert.deepEqual(record.changes, []);
+    assert.deepEqual(branch, { id: review.id, status: "running",
+      request: "Review", answer: "", modelLabel: model.label, outcome: "retained" });
+    assert.deepEqual(store.turns("chat", 1).map(t => t.id), [parent.id]);
+    assert.throws(() => store.rewind("ws", "chat", { id: review.id, head: review.id }), /another window/);
+    assert.throws(() => store.rewind("ws", "chat", { id: parent.id, head: parent.id }), /another window/);
+    store.checkpoint(review.id, "Partial", {}, 1, "failed", "Unavailable");
+    assert.equal(store.turnTrace("chat", parent.id).memoryBranches[0].error, "Unavailable");
+    const next = begin("Next", "New system");
+    assert.deepEqual(next.history.map(m => m.content), ["Earlier", "One", "Task", "Two"]);
+    assert.equal(store.turnCount("chat"), 3);
+    const page = JSON.parse(store.readConversation("ws", "chat", 2, 0));
+    assert.deepEqual(page.next, { turn: 3, offset: 0 });
+    const last = JSON.parse(store.readConversation("ws", "chat", 3, 0));
+    assert.equal(JSON.parse(last.content).question, "Next");
+    assert.equal(last.next, null);
+    const trace = store.turnTrace("chat", next.id);
+    assert.equal(trace.sequence, 3);
+    assert.deepEqual(trace.changes, [{ sequence: 3, source: "system", content: "New system", kind: "updated" }]);
+    store.rewind("ws", "chat", { id: next.id, head: next.id });
+    const edit = begin("Edited", "System", { replace: { id: parent.id, head: review.id } });
+    assert.deepEqual(store.turns("chat").map(t => t.id), [first.id, edit.id]);
+    assert.deepEqual(edit.history.map(m => m.content), ["Earlier", "One"]);
+  } finally {
+    store.close();
+  }
+});
+
 test("a stale model editor cannot overwrite newer settings or delete changed credentials", () => {
   const store = new Store(":memory:");
   try {

@@ -203,6 +203,25 @@ button:disabled { cursor: default; opacity: .5; }
 .trace-step:last-child::before { inset-block-end: auto; height: 15px; }
 .trace-step:only-child::before { content: none; }
 .trace-step[data-unplaced]::before { border-inline-start-style: dashed; }
+.trace-step[data-memory-branch] { padding-inline-start: calc(2 * var(--trace-rail-space)); }
+.trace-step[data-memory-branch]::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 16px;
+  inset-inline-start: 6px;
+  width: calc(var(--trace-rail-space) - 5px);
+  border-block-start: 1px solid var(--outline);
+  pointer-events: none;
+}
+.trace-step[data-memory-branch]:not([data-branch-start])::after {
+  inset-block: -2px 0;
+  inset-inline-start: calc(var(--trace-rail-space) + 6px);
+  width: 0;
+  border-block-start: 0;
+  border-inline-start: 1px dashed var(--outline);
+  z-index: -1;
+}
+.trace-step[data-memory-branch]:not([data-branch-start]) { isolation: isolate; }
 .trace-step[data-category="system"] { --trace-color: var(--trace-system); }
 .trace-step[data-category="context"] { --trace-color: var(--trace-context); }
 .trace-step[data-category="user"] { --trace-color: var(--trace-user); }

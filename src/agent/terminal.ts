@@ -4,7 +4,10 @@ import type { ToolExecution } from "./run";
 
 export async function runTerminal(folder: vscode.WorkspaceFolder, command: string, signal: AbortSignal) {
   signal.throwIfAborted();
-  const terminal = vscode.window.createTerminal({ name: "Prophet", cwd: folder.uri });
+  const terminal = vscode.window.createTerminal({
+    name: "Prophet", cwd: folder.uri,
+    env: { GIT_PAGER: "cat", PAGER: "cat" },
+  });
   const subscriptions: vscode.Disposable[] = [];
   let timer: NodeJS.Timeout | undefined;
   let abort: (() => void) | undefined;

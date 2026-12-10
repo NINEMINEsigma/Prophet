@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.2.79",
+  "version": "0.3.1",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,

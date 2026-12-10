@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { asObject } from "../models";
 import type { ToolDefinition } from "../provider-tools";
+import { defaultMemoryUpdatePrompt, legacyMemoryUpdatePrompt } from "./memory-update-prompt";
 import { defaultSummaryPrompt } from "./summary-prompt";
 import { agentPrompt } from "./prompt";
 import { defaultSubagentTemplates, loadSubagents } from "./subagents";
@@ -10,6 +11,7 @@ import { inFolder, workspaceToolDefinitions } from "./tools";
 type AgentPrompts = {
   system: string;
   summary: string;
+  memoryUpdate: string;
   tools: readonly ToolDefinition[];
   conversationReader: ToolDefinition;
 };
@@ -27,7 +29,7 @@ export const conversationReader: ToolDefinition = {
   },
 };
 
-const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, tools: workspaceToolDefinitions, conversationReader };
+const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, memoryUpdate: defaultMemoryUpdatePrompt, tools: workspaceToolDefinitions, conversationReader };
 const fs = vscode.workspace.fs;
 const memoryRegions = ["profile", "people", "topics", "lessons", "events"] as const;
 
@@ -53,7 +55,7 @@ export async function workspaceMemory(folder: vscode.WorkspaceFolder) {
 export const workspacePromptInstructions = [
   "Prophet creates editable default subagent profiles in .prophet/subagents at workspace initialization or refresh, without overwriting existing files. Delegate by exact name when a role helps with the task or the user requests it. Pass the scope, relevant inputs, and expected deliverable; a subagent does not receive the parent conversation.",
   "To change a subagent, edit its existing .prophet/subagents/<name>.md file. To add a role, create a new file with a unique name. Use a YAML header with description, optional name (defaults to filename stem), and optional model (saved configuration ID or unique display name, defaults to the current chat model). Prophet Settings → Agent can override the model for each workspace role without editing this file. The Markdown body is the subagent's role prompt.",
-  "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. The conversation summary prompt is .prophet/system/summary.md. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
+  "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. The conversation summary prompt is .prophet/system/summary.md. The automatic post-turn memory review criteria are in .prophet/system/memory-update.md. The review's decision and reporting protocol is not editable. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
   "When the user asks to change a workspace prompt, read the corresponding Markdown file and edit it with workspace tools. In a tool prompt, keep the parameter headings tied to the tool's existing argument names.",
   "After editing system or tool prompts, ask the user to save changes and run Prophet: Refresh Workspace Prompts with an editor from that workspace folder active. Subagent registrations are read when invoked.",
 ].join("\n\n");
@@ -82,6 +84,7 @@ const promptTemplates = [
   { directory: "system", files: [
     { filename: "agent.md", content: defaultPrompts.system },
     { filename: "summary.md", content: defaultPrompts.summary },
+    { filename: "memory-update.md", content: defaultPrompts.memoryUpdate },
   ] },
   { directory: "tools", files: [...workspaceToolDefinitions, conversationReader].map(tool => ({
     filename: `${tool.name}.md`, content: toolMarkdown(tool),
@@ -123,6 +126,18 @@ async function restorePromptFiles(folder: vscode.WorkspaceFolder, parent: vscode
   for (const { filename, content } of files) await restoreFile(parent, filename, content);
 }
 
+async function migrateMemoryUpdatePrompt(folder: vscode.WorkspaceFolder, root: vscode.Uri) {
+  const directory = vscode.Uri.joinPath(root, "system");
+  const file = vscode.Uri.joinPath(directory, "memory-update.md");
+  if (!vscode.workspace.isTrusted || (await statIfExists(directory))?.type !== vscode.FileType.Directory ||
+      (await statIfExists(file))?.type !== vscode.FileType.File) return;
+  await inFolder(folder, file);
+  const current = Buffer.from(await fs.readFile(file));
+  if (!current.equals(Buffer.from(legacyMemoryUpdatePrompt + "\n"))) return;
+  if (vscode.workspace.textDocuments.some(doc => doc.isDirty && doc.uri.toString() === file.toString())) return;
+  await fs.writeFile(file, Buffer.from(defaultMemoryUpdatePrompt + "\n"));
+}
+
 async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: vscode.Uri) {
   const root = vscode.Uri.joinPath(folder.uri, ".prophet");
   if (deleted && !deleted.path.startsWith(root.path + "/")) return;
@@ -142,6 +157,7 @@ async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: v
     await restorePromptFiles(folder, parent, candidates);
   }
   if (!deleted) {
+    await migrateMemoryUpdatePrompt(folder, root);
     const { agents } = await loadSubagents(folder);
     const registeredNames = new Set(agents.map(({ name }) => name));
     const files = (await defaultSubagentTemplates()).filter(({ name }) => !registeredNames.has(name));
@@ -182,19 +198,20 @@ async function load(folder: vscode.WorkspaceFolder): Promise<AgentPrompts> {
     const source = await readPrompt(folder, root, "tools", `${tool.name}.md`);
     return source ? toolWithPrompt(tool, source) : tool;
   };
-  const [system, summary, tools, reader] = await Promise.all([
+  const [system, summary, memoryUpdate, tools, reader] = await Promise.all([
     readPrompt(folder, root, "system", "agent.md"),
     readPrompt(folder, root, "system", "summary.md"),
+    readPrompt(folder, root, "system", "memory-update.md"),
     Promise.all(workspaceToolDefinitions.map(loadTool)),
     loadTool(conversationReader),
   ]);
-  return { system: system || defaultPrompts.system, summary: summary || defaultPrompts.summary, tools, conversationReader: reader };
+  return { system: system || defaultPrompts.system, summary: summary || defaultPrompts.summary, memoryUpdate: memoryUpdate || defaultPrompts.memoryUpdate, tools, conversationReader: reader };
 }
 
 export class WorkspacePrompts implements vscode.Disposable {
   private readonly snapshots = new Map<string, Promise<AgentPrompts>>();
   private readonly promptDeletes = vscode.workspace.createFileSystemWatcher(
-    "**/.prophet/{system,tools,system/agent.md,system/summary.md,tools/*.md}", true, true,
+    "**/.prophet/{system,tools,system/agent.md,system/summary.md,system/memory-update.md,tools/*.md}", true, true,
   );
 
   constructor() {

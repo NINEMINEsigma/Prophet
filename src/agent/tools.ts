@@ -39,7 +39,9 @@ export const workspaceToolDefinitions: readonly ToolDefinition[] = [
       new_text: { ...string, description: "Replacement text. Use an empty string to remove the matched text." },
     }, ["path", "old_text", "new_text"]),
   definition("create_file", "Create a new file in the workspace without overwriting an existing file.", { path: pathProperty, content: string }, ["path", "content"]),
-  definition("run_terminal", "Run a shell command from the workspace root using the conversation's terminal approval setting. Returns the command's exit code and output. Use for builds, tests and other project commands.", { command: string }, ["command"]),
+  definition("run_terminal", "Run a shell command from the workspace root using the conversation's terminal approval setting. Returns the command's exit code and output. Use for builds, tests and other project commands.", { command: { ...string,
+    description: "Run non-interactively. Disable pagers (e.g. git --no-pager diff); never pipe to less or more. Narrow large output by path or line count instead.",
+  } }, ["command"]),
   definition("update_plan", "Show or update the user's working plan for a task with several steps.", { steps: { type: "array", maxItems: 12, items: {
     type: "object", required: ["title", "status"], additionalProperties: false, properties: { title: string, status: { type: "string", enum: ["pending", "in_progress", "complete"] } },
   } } }, ["steps"]),

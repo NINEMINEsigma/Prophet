@@ -76,15 +76,26 @@ test("clicked file links open the Markdown destination at the requested line wit
   await writeFile(join(outside, "secret.txt"), "outside the workspace");
   await symlink(outside, join(folders[0].uri.fsPath, "external"), "junction");
 
+  const packageName = "extension.VSIX";
+  const packagePath = join(folders[1].uri.fsPath, packageName);
+  await writeFile(packagePath, Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+  await writeFile(join(outside, packageName), "outside the workspace");
+  await mkdir(join(folders[0].uri.fsPath, "directory.vsix"));
+
+  const commands = [];
   const shown = [];
   const vscode = {
+    commands: { executeCommand: async (name, uri) => commands.push([name, uri.fsPath]) },
     Uri: { joinPath: (uri, ...rest) => toUri(join(uri.fsPath, ...rest)) },
     FileType: { File: 1, Directory: 2 },
     Range: class { constructor(...positions) { this.positions = positions; } },
     workspace: {
       workspaceFolders: folders,
       fs: { stat: async uri => ({ type: (await stat(uri.fsPath)).isFile() ? 1 : 2 }) },
-      openTextDocument: async uri => ({ uri, lineCount: lines.length, lineAt: line => ({ text: lines[line] }) }),
+      openTextDocument: async uri => {
+        assert.doesNotMatch(uri.fsPath, /\.vsix$/i);
+        return { uri, lineCount: lines.length, lineAt: line => ({ text: lines[line] }) };
+      },
     },
     TabInputCustom: class {},
     window: {
@@ -113,6 +124,14 @@ test("clicked file links open the Markdown destination at the requested line wit
   await open("%2foutside/secret.txt#L1");
   await open("command:workbench.action.closeActiveEditor");
   await assert.rejects(open("external/secret.txt#L1"), /File not found in this workspace/);
+  await open(`secondary/${packageName}#L2`);
+  await open(`%2e%2e/outside/${packageName}`);
+  await open(`file:///${packageName}`);
+  await open(`command:${packageName}`);
+  for (const invalid of [`external/${packageName}`, "missing.vsix", "directory.vsix"]) {
+    await assert.rejects(open(invalid), /File not found in this workspace/);
+  }
+  assert.deepEqual(commands, [["revealInExplorer", packagePath]]);
   assert.deepEqual(shown, [
     [primary, [9, 0, 9, 0]],
     [secondary, [11, 0, 14, lines[14].length]],

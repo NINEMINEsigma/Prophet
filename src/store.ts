@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { memoryUnchanged } from "./agent/memory-update-prompt";
 import { lifecycleContext, modelProfile, profileChanged, type ModelProfile } from "./agent/lifecycle";
 import type { AgentTrace, ToolActivity } from "./agent/run";
 import type { CallPayload, ModelCall, ModelCallKind } from "./call-record";
@@ -19,8 +20,10 @@ const assemblyColumns = `id, sequence, json_extract(agent, '$.sessionInput') AS 
     SELECT json_group_array(json(j.value)) FROM json_each(agent, '$.inputContext') j
     WHERE json_extract(j.value, '$.source') IN ('skills', 'skill_catalog', 'subagents')
   ) END AS catalogs`;
+// Legacy reviews already carry this tag. Keep the physical sequence for writes and edit guards.
+const visibleTurn = `json_type(agent, '$.memorySource') IS NOT 'text'`;
 const hasAssembly = `(json_type(agent, '$.sessionInput') = 'object' OR json_type(agent, '$.inputSystem') = 'text')
-  AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0`;
+  AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0 AND ${visibleTurn}`;
 
 function assemblyRecord(row: Record<string, unknown>): SessionInputRecord | undefined {
   if (typeof row.record === "string") return JSON.parse(row.record) as SessionInputRecord;
@@ -84,6 +87,30 @@ type Call = {
 
 export type ModelCallSummary = ModelCall & { kind: ModelCallKind; sequence: number; turn?: string };
 
+type BranchMessage = { role: "assistant" | "tool" | "context"; content: string; name?: string;
+  calls?: { name: string; arguments: string }[] };
+
+function projectBranchMessages(messages: readonly Message[]): BranchMessage[] {
+  const projected: BranchMessage[] = [];
+  const names = new Map<string, string>();
+  for (const message of messages) {
+    const { role, content } = message;
+    if (role === "assistant") {
+      const calls = message.calls?.map(call => {
+        names.set(call.id, call.name);
+        return { name: call.name, arguments: call.arguments };
+      });
+      projected.push({ role, content, ...(calls?.length && { calls }) });
+    } else if (role === "tool") {
+      const name = names.get(message.callId);
+      projected.push({ role, content, ...(name && { name }) });
+    } else if (role === "context") {
+      projected.push({ role, content });
+    }
+  }
+  return projected;
+}
+
 export class Store {
   private readonly db: DatabaseSync;
 
@@ -94,7 +121,12 @@ export class Store {
       this.db.exec("PRAGMA busy_timeout = 1500; PRAGMA foreign_keys = ON;");
       this.transaction(() => {
         const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
-        if (version === 4) return;
+        if (version === 7) return;
+        if (version === 5 || version === 6) {
+          if (version === 5) this.db.exec("ALTER TABLE discarded_memory_reviews ADD COLUMN messages TEXT");
+          return this.createReviewRecordSchema();
+        }
+        if (version === 4) return this.createMemoryBranchSchema();
         if (version === 1 || version === 2) {
           this.db.exec("ALTER TABLE turns ADD COLUMN agent TEXT;");
         } else if (version === 0) {
@@ -127,13 +159,39 @@ export class Store {
             summary TEXT NOT NULL, payload TEXT
           ) STRICT;
           CREATE INDEX model_call_details_turn ON model_call_details(turn, sequence DESC);
-          PRAGMA user_version = 4;
         `);
+        this.createMemoryBranchSchema();
       });
     } catch (error) {
       this.db.close();
       throw error;
     }
+  }
+
+  private createMemoryBranchSchema() {
+    this.db.exec(`
+      CREATE TABLE discarded_memory_reviews (
+        id TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        request TEXT NOT NULL, answer TEXT NOT NULL, modelLabel TEXT NOT NULL, error TEXT, messages TEXT
+      ) STRICT;
+      CREATE INDEX discarded_memory_parent ON discarded_memory_reviews(parent);
+      CREATE INDEX retained_memory_parent ON turns(conversation, json_extract(agent, '$.memorySource'), sequence)
+        WHERE json_type(agent, '$.memorySource') = 'text';
+      CREATE INDEX visible_turn_sequence ON turns(conversation, sequence) WHERE ${visibleTurn};
+    `);
+    this.createReviewRecordSchema();
+  }
+
+  private createReviewRecordSchema() {
+    this.db.exec(`
+      ALTER TABLE discarded_memory_reviews ADD COLUMN record TEXT;
+      CREATE TABLE archived_review_payloads (
+        id TEXT PRIMARY KEY, review TEXT NOT NULL REFERENCES discarded_memory_reviews(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX archived_payload_review ON archived_review_payloads(review);
+      PRAGMA user_version = 7;
+    `);
   }
 
   close() {
@@ -204,8 +262,13 @@ export class Store {
     `).all(workspace) as unknown as Conversation[];
   }
 
+  headTurnId(conversation: string): string | undefined {
+    return this.db.prepare("SELECT id FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT 1")
+      .get(conversation)?.id as string | undefined;
+  }
+
   turnCount(conversation: string): number {
-    return Number(this.db.prepare("SELECT COUNT(*) AS count FROM turns WHERE conversation = ?").get(conversation)?.count);
+    return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM turns WHERE conversation = ? AND ${visibleTurn}`).get(conversation)?.count);
   }
 
   turns(conversation: string, limit = -1): Turn[] {
@@ -213,7 +276,7 @@ export class Store {
       SELECT id, question, attachment, agent, answer, modelLabel, status, error,
         EXISTS(SELECT 1 FROM model_call_details WHERE turn = recent.id) AS hasCalls FROM (
         SELECT id, question, attachment, agent, answer, modelLabel, status, error, sequence
-        FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT ?
+        FROM turns WHERE conversation = ? AND ${visibleTurn} ORDER BY sequence DESC LIMIT ?
       ) AS recent ORDER BY sequence
     `).all(conversation, limit).map(({ agent, hasCalls, ...row }) => {
       const trace = decodeAgent(agent);
@@ -230,7 +293,7 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT DISTINCT json_extract(r.value, '$.conversation') AS id FROM turns t,
         json_each(t.attachment, '$.references') r
-      WHERE t.conversation = ? AND json_extract(r.value, '$.kind') = 'conversation'
+      WHERE t.conversation = ? AND ${visibleTurn} AND json_extract(r.value, '$.kind') = 'conversation'
         AND (? IS NULL OR t.sequence < (SELECT sequence FROM turns WHERE id = ?))
     `).all(conversation, before ?? null, before ?? null);
     return rows.map(row => String(row.id));
@@ -239,7 +302,7 @@ export class Store {
   readConversation(workspace: string, id: string, turn: number, offset: number): string {
     const row = this.db.prepare(`
       SELECT question, attachment, agent, answer, status, error FROM turns
-      WHERE conversation = (SELECT id FROM conversations WHERE workspace = ? AND id = ?)
+      WHERE conversation = (SELECT id FROM conversations WHERE workspace = ? AND id = ?) AND ${visibleTurn}
       ORDER BY sequence LIMIT 1 OFFSET ?
     `).get(workspace, id, turn - 1);
     if (!row) throw new Error("Conversation or turn no longer available.");
@@ -264,48 +327,83 @@ export class Store {
   }
 
   private assemblyChanges(conversation: string, sequence: number, current?: SessionInputRecord): SessionChange[] {
-    // A reference is reuse, not an event. For inline values (including legacy snapshots),
-    // compare with the preceding recorded state, not the first turn on the visible page.
-    if (!current || !sessionSources.some(source => {
-      const entry = current[source];
-      return "content" in entry && (entry.content !== null || entry.changed);
-    })) return [];
+    // Compare with the preceding visible assembly, not the first turn on the page.
+    if (!current) return [];
     const prior = this.db.prepare(`SELECT ${assemblyColumns} FROM turns
       WHERE conversation = ? AND sequence < ? AND ${hasAssembly} ORDER BY sequence DESC LIMIT 1`)
       .get(conversation, sequence);
     const previous = prior && assemblyRecord(prior);
     const owners = new Map<string, SessionInputRecord | undefined>();
+    const owner = (from: string) => {
+      if (!owners.has(from)) owners.set(from, this.readAssemblyRecord(conversation, from, sequence));
+      return owners.get(from);
+    };
     return sessionSources.flatMap<SessionChange>(source => {
-      const entry = current[source];
-      if ("from" in entry) return [];
+      let entry = current[source];
       let old = previous?.[source];
-      if (old && "from" in old) {
-        if (!owners.has(old.from)) owners.set(old.from, this.readAssemblyRecord(conversation, old.from, Number(prior?.sequence)));
-        old = owners.get(old.from)?.[source];
+      if ("from" in entry) {
+        if (entry.from === prior?.id || (old && "from" in old && entry.from === old.from)) return [];
+        // Legacy visible turns can reuse content first recorded by an internal review.
+        const original = owner(entry.from)?.[source];
+        if (!original || "from" in original) return [];
+        entry = original;
       }
+      if (old && "from" in old) old = owner(old.from)?.[source];
       const before = old && "content" in old ? old.content : null;
       if (entry.content === before) return [];
       return [{ sequence, source, content: entry.content, kind: entry.content === null ? "removed" : previous ? "updated" : "initial" }];
     });
   }
 
+  private memoryBranches(conversation: string, parent: string) {
+    // Discarded heads can reuse a sequence; insertion order preserves repeated no-op reviews.
+    const rows = this.db.prepare(`
+      SELECT id, status, request, answer, modelLabel, error, messages, record, outcome FROM (
+        SELECT id, 'complete' AS status, request, answer, modelLabel, error, messages, record, 'unchanged' AS outcome, 0 AS live, rowid AS ordinal
+        FROM discarded_memory_reviews WHERE parent = ?
+        UNION ALL
+        SELECT id, status, question, answer, modelLabel, error, json_extract(agent, '$.messages'), NULL, 'retained', 1, sequence FROM turns
+        WHERE conversation = ? AND json_type(agent, '$.memorySource') = 'text' AND json_extract(agent, '$.memorySource') = ?
+      ) ORDER BY live, ordinal
+    `).all(parent, conversation, parent);
+    return rows.map(row => {
+      const saved = typeof row.messages === "string" ? JSON.parse(row.messages) : undefined;
+      const messages = Array.isArray(saved) ? (row.outcome === "retained"
+        ? projectBranchMessages(saved) : saved as BranchMessage[]) : undefined;
+      const record = row.outcome === "retained" ? this.projectRecord(conversation, String(row.id), false)
+        : typeof row.record === "string" ? JSON.parse(row.record) as NonNullable<ReturnType<Store["projectRecord"]>> : undefined;
+      return { ...(record ? { record } : { warning: "The full review record is unavailable." }),
+        id: String(row.id), status: String(row.status), request: String(row.request), answer: String(row.answer),
+        modelLabel: String(row.modelLabel), ...(typeof row.error === "string" && { error: row.error }),
+        ...(messages?.length && { messages }), outcome: row.outcome as "unchanged" | "retained" };
+    });
+  }
+
   turnTrace(conversation: string, id: string) {
+    const record = this.projectRecord(conversation, id, true);
+    return record && { ...record, memoryBranches: this.memoryBranches(conversation, id) };
+  }
+
+  private projectRecord(conversation: string, id: string, visibleOnly: boolean) {
     const row = this.db.prepare(`
       SELECT sequence, question, agent, answer, status, error,
+        (SELECT COUNT(*) FROM turns WHERE conversation = t.conversation AND sequence <= t.sequence AND ${visibleTurn}) AS visibleSequence,
         json_array_length(attachment, '$.images') AS imageCount
-      FROM turns WHERE conversation = ? AND id = ?
+      FROM turns t WHERE conversation = ? AND id = ? ${visibleOnly ? `AND ${visibleTurn}` : ""}
     `).get(conversation, id);
     if (!row) return undefined;
     const sequence = Number(row.sequence);
     const trace = decodeAgent(row.agent);
     const record = trace && !trace.summaryOnly ? trace.sessionInput ?? legacySessionRecord(trace) : undefined;
-    const changes = this.assemblyChanges(conversation, sequence, record);
+    const visibleSequence = Number(row.visibleSequence);
+    const changes = this.assemblyChanges(conversation, sequence, record).map(change => ({ ...change, sequence: visibleSequence }));
     const inputs = traceTurnInputs(trace);
     const answer = String(row.answer);
-    const calls = this.db.prepare("SELECT sequence, kind, turn, summary FROM model_call_details WHERE turn = ? ORDER BY sequence")
-      .all(id).map(record => this.callSummary(record));
+    const calls = this.db.prepare(`SELECT sequence, kind, turn, summary, payload IS NOT NULL AS hasPayload
+      FROM model_call_details WHERE turn = ? ORDER BY sequence`).all(id)
+      .map(call => ({ ...this.callSummary(call), hasPayload: Boolean(call.hasPayload) }));
     return {
-      sequence, changes, question: String(row.question), imageCount: Number(row.imageCount ?? 0), input: trace?.input,
+      sequence: visibleSequence, changes, question: String(row.question), imageCount: Number(row.imageCount ?? 0), input: trace?.input,
       ...inputs, requests: trace?.requests ?? [], timeline: replyTimeline(trace, answer),
       activity: turnActivity(trace) ?? [], answer, status: row.status, error: row.error ?? undefined, calls,
     };
@@ -315,7 +413,7 @@ export class Store {
     const row = this.db.prepare(`
       SELECT t.question, t.attachment, t.sequence FROM turns t
       JOIN conversations c ON c.id = t.conversation
-      WHERE c.workspace = ? AND c.id = ? AND t.id = ? AND ? = (
+      WHERE c.workspace = ? AND c.id = ? AND t.id = ? AND ${visibleTurn} AND ? = (
         SELECT id FROM turns WHERE conversation = c.id ORDER BY sequence DESC LIMIT 1
       )
     `).get(workspace, conversation, target.id, target.head);
@@ -337,7 +435,7 @@ export class Store {
 
   hasWorkspaceMemory(conversation: string, folder: string, before?: string) {
     return Boolean(this.db.prepare(`
-      SELECT 1 FROM turns WHERE conversation = ? AND status IN ('complete', 'failed')
+      SELECT 1 FROM turns WHERE conversation = ? AND ${visibleTurn} AND status IN ('complete', 'failed')
         AND (? IS NULL OR sequence < (SELECT sequence FROM turns WHERE conversation = ? AND id = ?))
         AND json_extract(agent, '$.memoryFolder') = ? LIMIT 1
     `).get(conversation, before ?? null, conversation, before ?? null, folder));
@@ -349,7 +447,7 @@ export class Store {
     ).get(conversation, before)?.sequence ?? 0);
     const lastTurn = (complete: boolean) => this.db.prepare(`
       SELECT sequence, json_extract(agent, '$.modelProfile') AS profile FROM turns
-      WHERE conversation = ? AND sequence < ? AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0
+      WHERE conversation = ? AND sequence < ? AND ${visibleTurn} AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0
       ${complete ? "AND status = 'complete'" : ""}
       ORDER BY sequence DESC LIMIT 1
     `).get(conversation, cutoff);
@@ -366,7 +464,7 @@ export class Store {
         FROM model_call_details c WHERE c.turn = t.id AND c.kind = 'chat' AND json_extract(c.summary, '$.session') = t.conversation
         ORDER BY c.sequence DESC LIMIT 1
       ) END AS failure FROM turns t
-      WHERE t.conversation = ? AND t.sequence > ? AND t.sequence < ? AND t.status <> 'complete'
+      WHERE t.conversation = ? AND ${visibleTurn} AND t.sequence > ? AND t.sequence < ? AND t.status <> 'complete'
       ORDER BY t.sequence DESC LIMIT 3
     `).all(conversation, Number(completed?.sequence ?? 0), cutoff).reverse().map(row => ({
       status: row.status, failure: typeof row.failure === "string" ? JSON.parse(row.failure) : undefined,
@@ -374,10 +472,10 @@ export class Store {
     return lifecycleContext(outcomes, previous, current);
   }
 
-  history(conversation: string, includeTools: boolean, before?: string, modelRoute?: string): Message[] {
+  history(conversation: string, includeTools: boolean, before?: string, modelRoute?: string, reviewSource?: string): Message[] {
     return this.db.prepare(`
-      SELECT question, attachment, agent, answer, status FROM turns
-      WHERE conversation = ? AND status IN ('complete', 'failed')
+      SELECT id, question, attachment, agent, answer, status FROM turns
+      WHERE conversation = ? AND ${visibleTurn} AND status IN ('complete', 'failed')
         AND (? IS NULL OR sequence < (SELECT sequence FROM turns WHERE conversation = ? AND id = ?))
       ORDER BY sequence
     `).all(conversation, before ?? null, conversation, before ?? null).flatMap<Message>(row => {
@@ -388,7 +486,7 @@ export class Store {
       const prompt = trace?.inputContext === undefined
         ? turnInput(agent?.input ?? promptText(question, attachment), attachment?.images)
         : turnInput(trace.input, attachment?.images, agent?.inputContext
-          ?.filter(({ source }) => source !== "skills" && source !== "skill_catalog" && source !== "subagents" && source !== "lifecycle")
+          ?.filter(({ source }) => row.id === reviewSource || (source !== "skills" && source !== "skill_catalog" && source !== "subagents" && source !== "lifecycle"))
           ?? promptReferences(question, attachment));
       const answer = String(row.answer);
       // A failed trace may end with an assistant tool call whose result was never saved.
@@ -409,6 +507,33 @@ export class Store {
       this.removeTurns(conversation, turn.sequence);
       this.db.prepare("UPDATE conversations SET updated = ? WHERE id = ?").run(Date.now(), conversation);
       return turn;
+    });
+  }
+
+  discardMemoryTurn(conversation: string, id: string, source: string): boolean {
+    return this.transaction(() => {
+      const head = this.db.prepare(`SELECT id, sequence, status, answer, agent
+        FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT 1`).get(conversation);
+      if (!head || head.id !== id || head.status !== "complete") return false;
+      const trace = decodeAgent(head.agent);
+      if (!trace || trace.memorySource !== source || trace.activity.some(item => item.name !== "read_file" || item.status === "running")) return false;
+      // A failed read may be retried with a corrected path. Keep the review if the last read still failed.
+      if (trace.activity.at(-1)?.status === "failed") return false;
+      // The displayed answer can include commentary from earlier tool iterations. Only the final reply decides.
+      const final = trace.messages.at(-1);
+      const decision = final ? (final.role === "assistant" && !final.calls?.length ? final.content : "") : String(head.answer);
+      if (decision.trim() !== memoryUnchanged) return false;
+      // Snapshot while the review still owns its calls and input assembly references.
+      const record = this.projectRecord(conversation, id, false);
+      if (!record) throw new Error("Missing memory review record.");
+      const messages = projectBranchMessages(trace.messages);
+      this.db.prepare(`INSERT INTO discarded_memory_reviews (id, parent, request, answer, modelLabel, error, messages, record)
+        SELECT id, ?, question, answer, modelLabel, error, ?, ? FROM turns WHERE conversation = ? AND id = ?`)
+        .run(source, messages.length ? JSON.stringify(messages) : null, JSON.stringify(record), conversation, id);
+      this.db.prepare(`INSERT INTO archived_review_payloads (id, review, sequence, kind, summary, payload)
+        SELECT id, turn, sequence, kind, summary, payload FROM model_call_details WHERE turn = ? AND payload IS NOT NULL`).run(id);
+      this.removeTurns(conversation, Number(head.sequence));
+      return true;
     });
   }
 
@@ -434,11 +559,14 @@ export class Store {
   }
 
   beginTurn(workspace: string, conversation: string, question: string, attachment: Attachment | undefined, model: Model,
-    options: { trace?: AgentTrace; sessionInput?: SessionInput; replace?: TurnTarget; includeTools?: boolean;
+    options: { trace?: AgentTrace; sessionInput?: SessionInput; replace?: TurnTarget; memorySource?: string; includeTools?: boolean;
       validateInput?: (context: readonly ContextMessage[], system: string | undefined, sessionContext: readonly ContextMessage[]) => void } = {}) {
     const title = Array.from(question.trim().replace(/\s+/g, " ")).slice(0, 70).join("") || (attachment?.images?.length ? "Image message" : "");
     return this.transaction(() => {
       if (options.replace) this.removeTurns(conversation, this.target(workspace, conversation, options.replace).sequence);
+      if (options.memorySource !== undefined) {
+        this.target(workspace, conversation, { id: options.memorySource, head: options.memorySource });
+      }
       this.db.prepare("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?, ?)")
         .run(conversation, workspace, title, Date.now());
       const updated = this.db.prepare("UPDATE conversations SET updated = ? WHERE id = ? AND workspace = ?")
@@ -451,14 +579,16 @@ export class Store {
       const lifecycle = profile && !options.trace?.summaryOnly ? this.turnLifecycle(conversation, profile) : [];
       const session = options.trace && !options.trace.summaryOnly && options.sessionInput
         ? this.prepareSessionInput(conversation, options.sessionInput) : undefined;
-      const trace = options.trace && { ...options.trace, modelProfile: profile,
+      const initial: AgentTrace | undefined = options.trace ?? (options.memorySource !== undefined
+        ? { input: question, messages: [], activity: [] } : undefined);
+      const trace = initial && { ...initial, modelProfile: profile, memorySource: options.memorySource,
         ...(session && { sessionInput: session.record, inputSystem: undefined }),
-        ...(lifecycle.length && { inputContext: [...lifecycle, ...options.trace.inputContext ?? []] }) };
+        ...(lifecycle.length && { inputContext: [...lifecycle, ...initial.inputContext ?? []] }) };
       const inputSystem = session?.effective.system ?? trace?.inputSystem;
       const inputContext = trace?.inputContext;
       const sessionContext = session ? sessionContextMessages(session.effective) : [];
       options.validateInput?.(inputContext ?? [], inputSystem, sessionContext);
-      const history = this.history(conversation, options.includeTools ?? Boolean(trace), undefined, profile?.route);
+      const history = this.history(conversation, options.includeTools ?? Boolean(trace), undefined, profile?.route, options.memorySource);
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO turns (id, conversation, sequence, question, attachment, agent, modelLabel, status)
@@ -471,10 +601,13 @@ export class Store {
 
   checkpoint(id: string, answer: string, usage: Usage, duration: number, status: Turn["status"], error?: string, trace?: AgentTrace) {
     const saved = this.db.prepare(`
-      UPDATE turns SET answer = ?, status = ?, error = ?, input = ?, output = ?, cached = ?, cacheWrite = ?, duration = ?, agent = COALESCE(?, agent)
-      WHERE id = ? AND status = 'running'
+      UPDATE turns SET answer = ?, status = ?, error = ?, input = ?, output = ?, cached = ?, cacheWrite = ?, duration = ?,
+        agent = CASE WHEN replacement IS NULL THEN agent
+          WHEN json_type(agent, '$.memorySource') = 'text' THEN json_set(replacement, '$.memorySource', json_extract(agent, '$.memorySource'))
+          ELSE replacement END
+      FROM (SELECT ? AS replacement) WHERE id = ? AND status = 'running'
     `).run(answer, status, error ?? null, usage.input ?? null, usage.output ?? null,
-      usage.cached ?? null, usage.cacheWrite ?? null, duration, trace ? JSON.stringify(trace) : null, id);
+      usage.cached ?? null, usage.cacheWrite ?? null, duration, trace ? JSON.stringify({ ...trace, memorySource: undefined }) : null, id);
     return Boolean(saved.changes);
   }
 
@@ -513,7 +646,11 @@ export class Store {
     const row = this.db.prepare(`
       SELECT sequence, kind, turn, summary, payload FROM model_call_details WHERE id = ?
       ${conversation === undefined ? "" : "AND turn IN (SELECT id FROM turns WHERE conversation = ?)"}
-    `).get(id, ...(conversation === undefined ? [] : [conversation]));
+    `).get(id, ...(conversation === undefined ? [] : [conversation])) ?? (conversation === undefined ? undefined : this.db.prepare(`
+      SELECT a.sequence, a.kind, a.review AS turn, a.summary, a.payload FROM archived_review_payloads a
+      JOIN discarded_memory_reviews r ON r.id = a.review JOIN turns t ON t.id = r.parent
+      WHERE a.id = ? AND t.conversation = ?
+    `).get(id, conversation));
     if (!row) return undefined;
     const payload = typeof row.payload === "string" ? JSON.parse(row.payload) as CallPayload : undefined;
     return { call: this.callSummary(row), payload };

@@ -47,6 +47,7 @@ export type AgentTrace = {
   messages: Message[];
   activity: ToolActivity[];
   memoryFolder?: string;
+  memorySource?: string;
 };
 
 type Tools = {

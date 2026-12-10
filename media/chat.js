@@ -1044,8 +1044,8 @@
       }
       if (!state.busy && !state.editing) {
         const actions = element("div", "prompt-actions");
-        actions.append(turnAction(t("chat.msg.edit"), "pencil", "edit", turn, head),
-          turnAction(t(turn.id === head ? "chat.msg.withdraw" : "chat.msg.rewind"), "rewind", "rewind", turn, head));
+        actions.append(turnAction(t("chat.msg.edit"), "pencil", "edit", turn, state.physicalHead),
+          turnAction(t(turn.id === head ? "chat.msg.withdraw" : "chat.msg.rewind"), "rewind", "rewind", turn, state.physicalHead));
         prompt.append(actions);
       }
       const reply = element("div", "reply");
@@ -1132,6 +1132,7 @@
     const modelChanged = state?.selected !== incoming.selected;
     const wasBusy = state?.busy;
     const wasEditing = state?.editing;
+    const headChanged = state?.physicalHead !== incoming.physicalHead;
     const previousTurns = state?.turns;
     state = incoming;
     trace?.update(state);
@@ -1169,7 +1170,7 @@
       vscode.setState({ drafts });
       send("references-inserted", { tokens: pending });
     }
-    if (changed || wasBusy !== state.busy || wasEditing !== state.editing || state.accepted
+    if (changed || headChanged || wasBusy !== state.busy || wasEditing !== state.editing || state.accepted
       || typeof state.draft === "string" || state.turns.length !== previousTurns?.length
       || state.turns.some((turn, index) => turn.id !== previousTurns[index]?.id || turn.status !== previousTurns[index].status)) renderTurns();
     if (changed) scroller.scrollTop = scroller.scrollHeight;

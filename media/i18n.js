@@ -233,6 +233,8 @@
     ["chat.msg.calls.aria", "查看这条回复的模型调用", "View model calls for this reply"],
     ["chat.msg.copy", "复制", "Copy"],
     ["chat.msg.copy.aria", "复制回复", "Copy reply"],
+    ["chat.status.agentRunning", "Agent 正在运行…", "Agent is running…"],
+    ["chat.status.memoryReview", "正在审查是否更新记忆…", "Checking whether to update memory…"],
     ["chat.status.waiting", "等待模型…", "Waiting for model…"],
     ["chat.status.streaming", "正在输出…", "Streaming…"],
     ["chat.status.tools", "正在使用工具…", "Using tools…"],

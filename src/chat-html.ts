@@ -152,6 +152,7 @@ export function chatHtml(webview: vscode.Webview, assets: ChatAssets): string {
             <ul id="pending-review-files" aria-label="${t("chat.pending.files")}"></ul>
           </section>
           <form class="composer" aria-label="${t("chat.composer.label")}" novalidate>
+            <div id="agent-run-status" role="status"></div>
             <div id="editing" class="composer-context" hidden>
               <span>${t("chat.composer.editing")}</span>
               <button type="button" id="cancel-edit" class="subtle">${t("chat.composer.cancelEdit")}</button>

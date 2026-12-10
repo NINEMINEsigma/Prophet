@@ -51,7 +51,8 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private conversation: string;
   private readonly workspace: string;
   private summaryCache?: SummaryCache;
-  private busy = false;
+  private runPhase?: "reply" | "memory";
+  private get busy() { return this.runPhase !== undefined; }
   private disposed = false;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly store: Store, private readonly models: ModelManager,
@@ -220,6 +221,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
             <ul id="pending-review-files" aria-label="${t("chat.pending.files")}"></ul>
           </section>
           <form class="composer" aria-label="${t("chat.composer.label")}" novalidate>
+            <div id="agent-run-status" role="status"></div>
             <div id="editing" class="composer-context" hidden>
               <span>${t("chat.composer.editing")}</span>
               <button type="button" id="cancel-edit" class="subtle">${t("chat.composer.cancelEdit")}</button>
@@ -327,7 +329,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     this.post({
       type: "state", models, tabs, autoApprove: this.autoApproveTerminal(),
       immediateCommands: builtinCommands.filter(item => item.immediate).map(item => item.name), overflow: this.overflow(), selected: this.models.selected("chat")?.id,
-      conversation: this.conversation, title: current?.title, busy: this.busy, accepted, hasHistory: conversations.length > 0,
+      conversation: this.conversation, title: current?.title, busy: this.busy, runPhase: this.runPhase, accepted, hasHistory: conversations.length > 0,
       images: this.attachment?.images, attachment: this.attachment?.label,
       referenceTokens: this.attachment?.references?.map(ref => ref.token) ?? [], pendingReferences: this.pendingReferences,
       activeTurn: this.activeTurn, contextUsage: this.activeContext, draft,
@@ -883,7 +885,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const conversation = this.conversation;
     const abort = new AbortController();
     this.active = abort;
-    this.busy = true;
+    this.runPhase = memory ? "memory" : "reply";
     this.refresh();
     let turn: string | undefined;
     let followUp: MemoryReview | undefined;
@@ -1100,7 +1102,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       this.active = undefined;
       this.activeTurn = undefined;
       this.activeContext = undefined;
-      this.busy = false;
+      this.runPhase = undefined;
       if (!followUp) (this.owner ?? this).refreshAll();
       if (memory && turn) invalidateTrace(); // Also refresh the parent after the no-op child row was removed.
     }

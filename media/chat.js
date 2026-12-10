@@ -1136,6 +1136,13 @@
     const previousTurns = state?.turns;
     state = incoming;
     trace?.update(state);
+    const runStatus = get("agent-run-status");
+    const runLabel = state.busy ? t(state.runPhase === "memory" ? "chat.status.memoryReview" : "chat.status.agentRunning") : "";
+    if (runStatus.textContent !== runLabel) {
+      const scroll = followScroll();
+      runStatus.textContent = runLabel;
+      scroll();
+    }
     if (changed || wasEditing !== state.editing || state.busy) {
       pendingMention = undefined;
       question.readOnly = false;

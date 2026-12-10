@@ -834,6 +834,31 @@ main {
 
 .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 
+#agent-run-status:not(:empty) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 4px;
+  color: var(--muted);
+  font-size: .9em;
+}
+
+#agent-run-status:not(:empty)::before {
+  content: "";
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border: 1px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #agent-run-status:not(:empty)::before { animation: agent-run-spin .85s linear infinite; }
+}
+
+@keyframes agent-run-spin { to { transform: rotate(1turn); } }
+
 .question-editor { position: relative; }
 
 .composer #question, #question-format {

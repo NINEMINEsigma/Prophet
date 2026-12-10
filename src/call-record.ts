@@ -3,7 +3,7 @@ import type { Credentials, ModelDraft } from "./models";
 import { asObject } from "./models";
 import type { Usage } from "./provider";
 
-export type ModelCallKind = "chat" | "inline" | "commit" | "test";
+export type ModelCallKind = "chat" | "title" | "inline" | "commit" | "test";
 export type ModelCallStatus = "complete" | "cancelled" | "failed";
 
 export interface ModelCall {

@@ -109,7 +109,7 @@ export interface TurnTarget {
   head: string;
 }
 
-type CallKind = "inline" | "commit" | "test";
+type CallKind = Exclude<ModelCallKind, "chat">;
 type Call = {
   kind: CallKind;
   modelLabel: string;
@@ -154,7 +154,8 @@ export class Store {
       this.db.exec("PRAGMA busy_timeout = 1500; PRAGMA foreign_keys = ON;");
       this.transaction(() => {
         const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
-        if (version === 7) return;
+        if (version === 8) return;
+        if (version === 7) return this.createAutoTitleSchema();
         if (version === 5 || version === 6) {
           if (version === 5) this.db.exec("ALTER TABLE discarded_memory_reviews ADD COLUMN messages TEXT");
           return this.createReviewRecordSchema();
@@ -223,8 +224,15 @@ export class Store {
         sequence INTEGER NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL
       ) STRICT;
       CREATE INDEX archived_payload_review ON archived_review_payloads(review);
-      PRAGMA user_version = 7;
     `);
+    this.createAutoTitleSchema();
+  }
+
+  private createAutoTitleSchema() {
+    // NULL locks the title (including all existing conversations); an empty string
+    // is eligible, and a turn UUID permanently consumes that one attempt.
+    this.db.exec(`ALTER TABLE conversations ADD COLUMN autoTitleTurn TEXT;
+      PRAGMA user_version = 8;`);
   }
 
   close() {
@@ -600,15 +608,15 @@ export class Store {
 
   beginTurn(workspace: string, conversation: string, question: string, attachment: Attachment | undefined, model: Model,
     options: { trace?: AgentTrace; sessionInput?: SessionInput; replace?: TurnTarget; memorySource?: string; includeTools?: boolean;
-      validateInput?: (context: readonly ContextMessage[], system: string | undefined, sessionContext: readonly ContextMessage[]) => void } = {}) {
+      autoTitle?: boolean; validateInput?: (context: readonly ContextMessage[], system: string | undefined, sessionContext: readonly ContextMessage[]) => void } = {}) {
     const title = Array.from(question.trim().replace(/\s+/g, " ")).slice(0, 70).join("") || (attachment?.images?.length ? "Image message" : "");
     return this.transaction(() => {
       if (options.replace) this.removeTurns(conversation, this.target(workspace, conversation, options.replace).sequence);
       if (options.memorySource !== undefined) {
         this.target(workspace, conversation, { id: options.memorySource, head: options.memorySource });
       }
-      this.db.prepare("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?, ?)")
-        .run(conversation, workspace, title, Date.now());
+      this.db.prepare("INSERT OR IGNORE INTO conversations (id, workspace, title, updated, autoTitleTurn) VALUES (?, ?, ?, ?, ?)")
+        .run(conversation, workspace, title, Date.now(), options.autoTitle ? "" : null);
       const updated = this.db.prepare("UPDATE conversations SET updated = ? WHERE id = ? AND workspace = ?")
         .run(Date.now(), conversation, workspace);
       if (!updated.changes) throw new Error("This conversation belongs to a different workspace.");
@@ -652,8 +660,26 @@ export class Store {
   }
 
   renameConversation(workspace: string, id: string, title: string) {
-    this.db.prepare("UPDATE conversations SET title = ? WHERE id = ? AND workspace = ?").run(title, id, workspace);
+    this.db.prepare("UPDATE conversations SET title = ?, autoTitleTurn = NULL WHERE id = ? AND workspace = ?").run(title, id, workspace);
   }
+  claimAutomaticTitle(workspace: string, conversation: string, turn: string): boolean {
+    // One window can claim the attempt. Do not require the turn to remain the head.
+    const result = this.db.prepare(`
+      UPDATE conversations SET autoTitleTurn = ? WHERE workspace = ? AND id = ? AND autoTitleTurn = ''
+        AND EXISTS (SELECT 1 FROM turns WHERE id = ? AND conversation = conversations.id
+          AND status = 'complete' AND ${visibleTurn} AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0)
+    `).run(turn, workspace, conversation, turn);
+    return Boolean(result.changes);
+  }
+
+  applyAutomaticTitle(workspace: string, conversation: string, turn: string, title: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE conversations SET title = ?, autoTitleTurn = NULL WHERE workspace = ? AND id = ? AND autoTitleTurn = ?
+        AND EXISTS (SELECT 1 FROM turns WHERE id = ? AND conversation = conversations.id AND status = 'complete')
+    `).run(title, workspace, conversation, turn, turn);
+    return Boolean(result.changes);
+  }
+
 
   deleteConversation(workspace: string, id: string) {
     this.db.prepare("DELETE FROM conversations WHERE id = ? AND workspace = ?").run(id, workspace);

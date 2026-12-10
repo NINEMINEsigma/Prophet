@@ -1233,6 +1233,14 @@
       vscode.setState({ drafts });
     }
     if (data.type === "state") render(data);
+    if (data.type === "conversation-title" && state) {
+      const tab = state.tabs.find(item => item.id === data.conversation);
+      if (tab) {
+        tab.title = data.title;
+        if (state.conversation === data.conversation) state.title = data.title;
+        renderTabs();
+      }
+    }
     trace?.receive(data);
     if (data.type === "mention-options" && skillMenu?.marker === "@" && skillMenu.request === data.request) {
       skillMenu.items = data.items;

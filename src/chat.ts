@@ -11,6 +11,7 @@ import { loadSubagents, subagentModel, subagentModelKey, type SubagentModelPrefe
 import { inFolder, readWorkspaceFile, uriFor, WorkspaceTools } from "./agent/tools";
 import { conversationReader, memoryInstructions, workspaceMemory, workspacePromptInstructions, type WorkspacePrompts } from "./agent/workspace-prompts";
 import { discoverWorkspaceSkills, workspaceSkillContext, workspaceSkillInstructions } from "./agent/workspace-skills";
+import { automaticTitleSetting, titleInput } from "./chat-title";
 import { previewContext, requireContext, turnInput, type ContextUsage } from "./context";
 import { language, t } from "./i18n";
 import { asObject, type Model } from "./models";
@@ -850,6 +851,26 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     }
   }
 
+  private automaticTitlesEnabled() {
+    return vscode.workspace.getConfiguration("prophet").get(automaticTitleSetting, true);
+  }
+
+  private async updateAutomaticTitle(conversation: string, turn: string, model: Model, question: string) {
+    const root = this.owner ?? this;
+    try {
+      if (!this.automaticTitlesEnabled()) return;
+      const input = titleInput(question);
+      if (!input || !this.store.claimAutomaticTitle(this.workspace, conversation, turn)) return;
+      const title = await this.models.generateTitle(model, input);
+      if (!root.disposed && title && this.automaticTitlesEnabled()
+        && this.store.applyAutomaticTitle(this.workspace, conversation, turn, title)) {
+        root.selected?.post({ type: "conversation-title", conversation, title });
+      }
+    } catch {
+      // The existing title is the fallback. A title request must not affect the reply.
+    }
+  }
+
   private async send(question: string, memory?: MemoryReview): Promise<void> {
     const invocation = slashInvocation(question);
     const builtin = builtinCommands.find(command => command.name === invocation?.name);
@@ -1035,6 +1056,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       abort.signal.throwIfAborted();
       const startedTurn = this.store.beginTurn(this.workspace, conversation, input, attachment, model, {
         trace: agent, sessionInput, replace: edit, memorySource: memory?.turn, includeTools: Boolean(agentTools),
+        autoTitle: !memory && !summarizeNow && this.automaticTitlesEnabled(),
         validateInput: summarizeNow ? undefined : (context, system, sessionContext) =>
           requireContext(turnInput(input, attachment?.images, context), system ?? "", model.contextWindow, agentTools?.definitions, sessionContext),
       });
@@ -1081,9 +1103,12 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       if (saved && turn && !stop && !this.disposed && !abort.signal.aborted) {
         if (memory) {
           this.store.discardMemoryTurn(conversation, turn, memory.turn);
-        } else if (!summarizeNow && folder && workspaceTools && vscode.workspace.isTrusted
-          && vscode.workspace.workspaceFolders?.some(item => item.uri.toString() === folder.uri.toString())) {
-          followUp = { turn, folder, model, sessionInput };
+        } else if (!summarizeNow) {
+          if (answer.trim()) void this.updateAutomaticTitle(conversation, turn, model, question);
+          if (folder && workspaceTools && vscode.workspace.isTrusted
+            && vscode.workspace.workspaceFolders?.some(item => item.uri.toString() === folder.uri.toString())) {
+            followUp = { turn, folder, model, sessionInput };
+          }
         }
       }
       if (!saved) this.notice(new Error(t("ext.chat.error.changedWindow")));

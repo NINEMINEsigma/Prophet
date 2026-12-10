@@ -254,6 +254,12 @@
           "scope": "application",
           "description": "Language for Prophet's chat, settings and review interfaces."
         },
+        "prophet.chat.autoTitle": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Use the chat model to title new conversations in the background after the first complete text turn. This makes one additional request using an excerpt of the user's message."
+        },
         "prophet.inline.enabled": {
           "type": "boolean",
           "default": false,

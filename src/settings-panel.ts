@@ -10,6 +10,7 @@ import { loadSubagents, subagentModelKey, type SubagentModelPreference } from ".
 import { uriFor } from "./agent/tools";
 import type { WorkspacePrompts } from "./agent/workspace-prompts";
 import { discoverWorkspaceSkills } from "./agent/workspace-skills";
+import { automaticTitleSetting } from "./chat-title";
 import { updateProphetSetting } from "./configuration";
 import { language, t } from "./i18n";
 import type { ModelManager, ModelTestResult } from "./model-manager";
@@ -131,6 +132,7 @@ export class SettingsPanel implements vscode.Disposable {
         "agent.autoApproveTerminal": this.terminalApproval.automatic,
         "agent.maxModelRequestsPerTurn": config.get("agent.maxModelRequestsPerTurn", defaultMaxModelRequestsPerTurn),
         "agent.maxConcurrentSubagents": config.get("agent.maxConcurrentSubagents", defaultSubagentConcurrency),
+        [automaticTitleSetting]: config.get(automaticTitleSetting, true),
         "inline.enabled": config.get("inline.enabled", false),
         "provider.requestTimeoutSeconds": config.get("provider.requestTimeoutSeconds", 3600),
         "provider.streamIdleTimeoutSeconds": config.get("provider.streamIdleTimeoutSeconds", 1800),
@@ -168,6 +170,7 @@ export class SettingsPanel implements vscode.Disposable {
         await this.terminalApproval.setAutomatic(value);
         this.refreshChat();
         return;
+      case automaticTitleSetting:
       case "inline.enabled":
         if (typeof value !== "boolean") throw new Error(t("settings.error.boolean"));
         break;

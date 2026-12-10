@@ -253,7 +253,8 @@ test("opening a v4 database exposes an existing tagged review under its parent",
   try {
     const db = new DatabaseSync(file);
     try {
-      db.exec(`CREATE TABLE turns (id TEXT PRIMARY KEY, conversation TEXT, sequence INTEGER, question TEXT, attachment TEXT,
+      db.exec(`CREATE TABLE conversations (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL);
+        CREATE TABLE turns (id TEXT PRIMARY KEY, conversation TEXT, sequence INTEGER, question TEXT, attachment TEXT,
           agent TEXT, answer TEXT, modelLabel TEXT, status TEXT, error TEXT);
         CREATE TABLE model_call_details (sequence INTEGER PRIMARY KEY, turn TEXT, kind TEXT, summary TEXT, payload TEXT);
         INSERT INTO turns VALUES ('first', 'chat', 1, 'Task', NULL, NULL, 'OK', 'Model', 'complete', NULL),
@@ -293,6 +294,7 @@ test("v5 archived reviews keep their answer without inventing messages", () => {
     const db = new DatabaseSync(file);
     try {
       db.exec(`DROP TABLE archived_review_payloads;
+        ALTER TABLE conversations DROP COLUMN autoTitleTurn;
         ALTER TABLE discarded_memory_reviews DROP COLUMN record;
         ALTER TABLE discarded_memory_reviews DROP COLUMN messages; PRAGMA user_version = 5;`);
       db.prepare("INSERT INTO discarded_memory_reviews VALUES ('old', ?, 'Review', 'Legacy answer', 'Model', NULL)").run(parent);
@@ -537,5 +539,86 @@ test("editing and rewinding update the conversation atomically and retain model 
     assert.equal(store.usage()[0].output, 20);
   } finally {
     store.close();
+  }
+});
+
+test("only one window can claim an automatic title, and a later turn does not invalidate it", () => {
+  const directory = mkdtempSync(join(tmpdir(), "prophet-auto-title-"));
+  const file = join(directory, "session.sqlite");
+  const first = new Store(file);
+  const second = new Store(file);
+  try {
+    const failed = first.beginTurn("ws", "chat", "Original question", undefined, model, { autoTitle: true }).id;
+    assert.equal(first.conversations("ws")[0].title, "Original question");
+    assert.equal(first.claimAutomaticTitle("ws", "chat", failed), false);
+    first.checkpoint(failed, "", {}, 1, "failed");
+    assert.equal(first.claimAutomaticTitle("ws", "chat", failed), false);
+    const turn = first.beginTurn("ws", "chat", "Retry", undefined, model).id;
+    first.checkpoint(turn, "Reply", {}, 1, "complete");
+    assert.equal(second.claimAutomaticTitle("elsewhere", "chat", turn), false);
+    assert.equal(first.claimAutomaticTitle("ws", "chat", turn), true);
+    assert.equal(second.claimAutomaticTitle("ws", "chat", turn), false);
+    const later = second.beginTurn("ws", "chat", "Continue", undefined, model).id;
+    second.checkpoint(later, "Later reply", {}, 1, "complete");
+    const updated = second.conversations("ws")[0].updated;
+    assert.equal(first.applyAutomaticTitle("ws", "chat", later, "Wrong turn"), false);
+    assert.equal(first.applyAutomaticTitle("ws", "chat", turn, "Generated title"), true);
+    assert.equal(second.claimAutomaticTitle("ws", "chat", later), false);
+    assert.deepEqual(second.conversations("ws")[0], { id: "chat", title: "Generated title", updated });
+  } finally {
+    second.close();
+    first.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a manual rename, removal of the source turn, or deletion beats an in-flight automatic title", () => {
+  const store = new Store(":memory:");
+  try {
+    for (const chat of ["rename", "rewind", "replace", "delete"]) {
+      const turn = store.beginTurn("ws", chat, "Fallback", undefined, model, { autoTitle: true }).id;
+      store.checkpoint(turn, "Reply", {}, 1, "complete");
+      assert.equal(store.claimAutomaticTitle("ws", chat, turn), true);
+      const target = { id: turn, head: turn };
+      if (chat === "rename") store.renameConversation("ws", chat, "Fallback");
+      if (chat === "rewind") store.rewind("ws", chat, target);
+      if (chat === "replace") store.beginTurn("ws", chat, "Edited question", undefined, model, { replace: target });
+      if (chat === "delete") store.deleteConversation("ws", chat);
+      assert.equal(store.applyAutomaticTitle("ws", chat, turn, "Late result"), false);
+      assert.equal(store.conversations("ws").find(item => item.id === chat)?.title, chat === "delete" ? undefined : "Fallback");
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test("v7 history keeps its title after migration and stays ineligible when resumed", () => {
+  const directory = mkdtempSync(join(tmpdir(), "prophet-v7-"));
+  const file = join(directory, "session.sqlite");
+  try {
+    const initial = new Store(file);
+    try {
+      const turn = initial.beginTurn("ws", "chat", "Historical title", undefined, model).id;
+      initial.checkpoint(turn, "Original reply", {}, 1, "complete");
+    } finally {
+      initial.close();
+    }
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("ALTER TABLE conversations DROP COLUMN autoTitleTurn; PRAGMA user_version = 7;");
+    } finally {
+      db.close();
+    }
+    const store = new Store(file);
+    try {
+      const turn = store.beginTurn("ws", "chat", "Follow-up", undefined, model, { autoTitle: true }).id;
+      store.checkpoint(turn, "New reply", {}, 1, "complete");
+      assert.equal(store.claimAutomaticTitle("ws", "chat", turn), false);
+      assert.equal(store.conversations("ws")[0].title, "Historical title");
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });

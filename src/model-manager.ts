@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
 import type { CallLog, ModelCallKind } from "./call-record";
+import { parseTitle, titlePrompt } from "./chat-title";
 import { updateProphetSetting } from "./configuration";
 import { requireContext } from "./context";
 import { t } from "./i18n";
@@ -103,8 +104,17 @@ export class ModelManager implements vscode.Disposable {
     return (await this.request(kind, model, () => this.secret(model), messages, system, options)).text;
   }
 
+  async generateTitle(model: Model, input: string) {
+    const titleTimeoutMs = 20_000;
+    const configuredTimeout = providerTimeouts().timeoutMs;
+    const result = await this.request("title", model, () => this.secret(model), [{ role: "user", content: input }], titlePrompt, {
+      timeoutMs: Math.min(configuredTimeout || titleTimeoutMs, titleTimeoutMs),
+    });
+    return result.stopReason ? undefined : parseTitle(result.text);
+  }
+
   private async request(
-    kind: "inline" | "commit" | "test", model: ModelDraft, authenticate: () => Promise<Credentials>,
+    kind: Exclude<ModelCallKind, "chat">, model: ModelDraft, authenticate: () => Promise<Credentials>,
     messages: readonly Message[], system: string, options: Generation,
   ) {
     const started = Date.now();

@@ -469,6 +469,9 @@
     ["settings.skills.untrusted", "工作区未受信任，未加载技能。", "Skills not loaded: workspace is untrusted."],
     ["settings.skills.none", "未发现技能。", "No skills found."],
     ["settings.skills.open", "打开文件", "Open file"],
+    ["settings.general.chat", "聊天", "Chat"],
+    ["settings.general.autoTitle", "自动生成会话标题", "Automatic conversation titles"],
+    ["settings.general.autoTitle.hint", "新会话首次完成带文字的对话后，用聊天模型在后台生成标题。额外请求仅发送用户消息的开头，不发送附件。", "After a new conversation’s first complete text turn, make one background request to the chat model with an excerpt of the user’s message and no attachments."],
     ["settings.skills.open.aria", "打开 {name} 的 SKILL.md", "Open the SKILL.md for {name}"],
     ["settings.skills.issues", "扫描提示", "Scan notes"],
     ["settings.memory.title", "记忆", "Memory"],
@@ -562,6 +565,7 @@
     ["settings.calls.field.detailed", "详细记录", "Detailed logging"],
     ["settings.calls.field.errorKind", "错误类型", "Error type"],
     ["settings.calls.field.error", "错误信息", "Error message"],
+    ["settings.calls.kind.title", "自动标题", "Automatic title"],
 
     // Settings: usage
     ["settings.usage.title", "用量", "Usage"],

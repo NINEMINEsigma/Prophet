@@ -14,7 +14,7 @@ document.body.hidden = false;
   const navigation = Array.from(document.querySelectorAll("[data-page]"));
   const fields = new Map(Array.from(document.querySelectorAll("[data-setting]"), field => [field.dataset.setting, field]));
   const detailTabs = Array.from(document.querySelectorAll("[data-detail]"));
-  const kinds = ["chat", "inline", "commit", "test"];
+  const kinds = ["chat", "title", "inline", "commit", "test"];
   const kind = new Proxy({}, { get: (_, key) => kinds.includes(key) ? t(`settings.calls.kind.${key}`) : undefined });
   const usage = new UsageView(get("page-usage"), kind);
   const status = new Proxy({}, { get: (_, key) => ["complete", "failed", "cancelled"].includes(key) ? t(`settings.calls.status.${key}`) : undefined });

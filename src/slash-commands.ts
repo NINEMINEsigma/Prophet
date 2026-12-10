@@ -1,10 +1,12 @@
 import * as vscode from "vscode";
+import type { RiperPhase } from "./agent/riper-task";
 import { inFolder, readWorkspaceFile, uriFor } from "./agent/tools";
 import { t } from "./i18n";
 
 export const builtinCommands = [
   { name: "summarize", description: "Summarize this conversation using the workspace summary prompt." },
   { name: "init", get description() { return t("chat.command.init.description"); } },
+  { name: "riper", get description() { return t("chat.command.riper.start"); } },
   { name: "yolo", immediate: true, description: "Toggle automatic terminal approval for this conversation." },
   { name: "new", immediate: true, description: "Open a new conversation tab." },
   { name: "history", immediate: true, description: "Open conversation history." },
@@ -33,9 +35,17 @@ async function commandNames(folder: vscode.WorkspaceFolder) {
   }
 }
 
-export async function commandCatalog(folder?: vscode.WorkspaceFolder) {
+export async function commandCatalog(folder?: vscode.WorkspaceFolder, riperPhase?: RiperPhase) {
   const names = folder && vscode.workspace.isTrusted ? await commandNames(folder) : [];
-  return [...builtinCommands, ...names.map(name => ({ name, description: `${directory}/${name}.md` }))];
+  const riper = riperPhase ? [
+    { name: "plan", description: t("chat.command.riper.plan"), available: riperPhase !== "research" && riperPhase !== "execute" },
+    { name: "execute", description: t("chat.command.riper.execute"), available: riperPhase === "ready" || riperPhase === "execute" },
+    { name: "riper-review", description: t("chat.command.riper.review"), available: riperPhase === "execute" },
+    { name: "riper-links", description: t("chat.command.riper.links"), available: true },
+  ] : [];
+  return [...builtinCommands, ...riper.filter(item => item.available).map(({ name, description }) => ({ name, description })),
+    ...names.filter(name => !riper.some(item => item.name === name))
+    .map(name => ({ name, description: `${directory}/${name}.md` }))];
 }
 
 const initPrompt = [

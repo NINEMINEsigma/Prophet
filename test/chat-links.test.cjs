@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
-const { mkdir, mkdtemp, rm, stat, symlink, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } = require("node:fs/promises");
 const Module = require("node:module");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
@@ -32,6 +32,8 @@ test("chat renders standard and escaped workspace citations with the original li
   assert.match(markdown.renderInline("[prophet-test.txt](prophet-test.txt:3)"), /data-workspace-link="prophet-test\.txt#L3"[^>]*>prophet-test\.txt<\/a>/);
   assert.match(markdown.renderInline("[source]\\(src/main.py:8-12\\)"), /data-workspace-link="src\/main\.py#L8-L12"/);
   assert.match(markdown.renderInline("[README](README.md)"), /data-workspace-link="README.md"/);
+  assert.match(markdown.renderInline("[README](README.md#riper-5-任务会话)"), /data-workspace-link="README\.md#riper-5-%/);
+  assert.match(markdown.renderInline("[task section](#original-request)"), /data-workspace-link="#original-request"/);
   assert.match(markdown.renderInline("[site](https://example.org)"), /href="https:\/\/example.org"/);
   assert.doesNotMatch(markdown.renderInline("[command](command:workbench.action.closeActiveEditor)"), /<a /);
   assert.doesNotMatch(markdown.renderInline("[internal](command:3)"), /<a /);
@@ -91,10 +93,13 @@ test("clicked file links open the Markdown destination at the requested line wit
     Range: class { constructor(...positions) { this.positions = positions; } },
     workspace: {
       workspaceFolders: folders,
+      getConfiguration: () => ({ get: () => "en" }),
       fs: { stat: async uri => ({ type: (await stat(uri.fsPath)).isFile() ? 1 : 2 }) },
       openTextDocument: async uri => {
         assert.doesNotMatch(uri.fsPath, /\.vsix$/i);
-        return { uri, lineCount: lines.length, lineAt: line => ({ text: lines[line] }) };
+        const text = await readFile(uri.fsPath, "utf8");
+        const documentLines = text.split("\n");
+        return { uri, getText: () => text, lineCount: documentLines.length, lineAt: line => ({ text: documentLines[line] }) };
       },
     },
     TabInputCustom: class {},
@@ -113,7 +118,8 @@ test("clicked file links open the Markdown destination at the requested line wit
   } finally {
     Module._load = originalLoad;
   }
-  const chat = new Chat({ workspaceState: { get: () => undefined } }, { conversations: () => [] }, {});
+  let task;
+  const chat = new Chat({ workspaceState: { get: () => undefined } }, { conversations: () => [], preference: () => task }, {});
   chat.busy = true;
   const open = href => chat.receive({ type: "open-file-link", href });
 
@@ -136,5 +142,27 @@ test("clicked file links open the Markdown destination at the requested line wit
     [primary, [9, 0, 9, 0]],
     [secondary, [11, 0, 14, lines[14].length]],
     [primary, undefined],
+  ]);
+
+  shown.length = 0;
+  const root = folders[1].uri.fsPath;
+  const id = "527f5525-d896-445c-a806-4c49d74580bc";
+  const taskPath = join(root, ".prophet", "tasks", `${id}.md`);
+  await mkdir(join(root, ".prophet", "tasks"), { recursive: true });
+  await writeFile(taskPath, "# Task\n\n## Original Request\n\n## 计划\n\n## 计划\n");
+  await writeFile(join(root, "README.md"), "# Example\n\n### RIPER-5 任务会话");
+  await writeFile(join(folders[0].uri.fsPath, "only-primary.md"), "# Elsewhere");
+  await open("README.md#riper-5-任务会话");
+  task = JSON.stringify({ id, folder: folders[1].uri.toString(), phase: "plan" });
+  await open("#original-request");
+  await open(`.prophet/tasks/${id}.md#${encodeURIComponent("计划-1")}`);
+  await open("loopengine/main.py#L10");
+  await assert.rejects(open("only-primary.md"), /File not found/);
+  await assert.rejects(open("README.md#missing"), /Markdown heading not found/);
+  assert.deepEqual(shown, [
+    [join(root, "README.md"), [2, 0, 2, 0]],
+    [taskPath, [2, 0, 2, 0]],
+    [taskPath, [6, 0, 6, 0]],
+    [secondary, [9, 0, 9, 0]],
   ]);
 });

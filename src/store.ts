@@ -498,6 +498,7 @@ export class Store {
     const lastTurn = (complete: boolean) => this.db.prepare(`
       SELECT sequence, json_extract(agent, '$.modelProfile') AS profile FROM turns
       WHERE conversation = ? AND sequence < ? AND ${visibleTurn} AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0
+        AND COALESCE(json_extract(agent, '$.riperIsolated'), 0) = 0
       ${complete ? "AND status = 'complete'" : ""}
       ORDER BY sequence DESC LIMIT 1
     `).get(conversation, cutoff);
@@ -515,6 +516,7 @@ export class Store {
         ORDER BY c.sequence DESC LIMIT 1
       ) END AS failure FROM turns t
       WHERE t.conversation = ? AND ${visibleTurn} AND t.sequence > ? AND t.sequence < ? AND t.status <> 'complete'
+        AND COALESCE(json_extract(t.agent, '$.riperIsolated'), 0) = 0
       ORDER BY t.sequence DESC LIMIT 3
     `).all(conversation, Number(completed?.sequence ?? 0), cutoff).reverse().map(row => ({
       status: row.status, failure: typeof row.failure === "string" ? JSON.parse(row.failure) : undefined,
@@ -530,13 +532,14 @@ export class Store {
       ORDER BY sequence
     `).all(conversation, before ?? null, conversation, before ?? null).flatMap<Message>(row => {
       const trace = decodeAgent(row.agent);
+      if (trace?.riperIsolated) return [];
       const agent = includeTools ? trace : undefined;
       const attachment = decodeAttachment(row.attachment);
       const question = String(row.question);
       const prompt = trace?.inputContext === undefined
         ? turnInput(agent?.input ?? promptText(question, attachment), attachment?.images)
         : turnInput(trace.input, attachment?.images, agent?.inputContext
-          ?.filter(({ source }) => row.id === reviewSource || (source !== "skills" && source !== "skill_catalog" && source !== "subagents" && source !== "lifecycle"))
+          ?.filter(({ source }) => source !== "task" && (row.id === reviewSource || (source !== "skills" && source !== "skill_catalog" && source !== "subagents" && source !== "lifecycle")))
           ?? promptReferences(question, attachment));
       const answer = String(row.answer);
       // A failed trace may end with an assistant tool call whose result was never saved.
@@ -659,9 +662,6 @@ export class Store {
     return Boolean(saved.changes);
   }
 
-  renameConversation(workspace: string, id: string, title: string) {
-    this.db.prepare("UPDATE conversations SET title = ?, autoTitleTurn = NULL WHERE id = ? AND workspace = ?").run(title, id, workspace);
-  }
   claimAutomaticTitle(workspace: string, conversation: string, turn: string): boolean {
     // One window can claim the attempt. Do not require the turn to remain the head.
     const result = this.db.prepare(`
@@ -680,9 +680,15 @@ export class Store {
     return Boolean(result.changes);
   }
 
+  renameConversation(workspace: string, id: string, title: string) {
+    this.db.prepare("UPDATE conversations SET title = ?, autoTitleTurn = NULL WHERE id = ? AND workspace = ?").run(title, id, workspace);
+  }
 
   deleteConversation(workspace: string, id: string) {
-    this.db.prepare("DELETE FROM conversations WHERE id = ? AND workspace = ?").run(id, workspace);
+    this.transaction(() => {
+      const result = this.db.prepare("DELETE FROM conversations WHERE id = ? AND workspace = ?").run(id, workspace);
+      if (result.changes) this.db.prepare("DELETE FROM preferences WHERE key = ?").run(`riper.task.${id}`);
+    });
   }
 
   recordCall(call: Call) {

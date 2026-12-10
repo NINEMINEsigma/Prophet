@@ -6,6 +6,8 @@ export interface ContextUsage {
   system: number;
   tools: number;
   conversation: number;
+  // Included in conversation, exposed separately for the task-file breakdown.
+  task?: number;
   omittedTurns: number;
   overBudget: boolean;
 }
@@ -55,9 +57,12 @@ function contextPlan(
   window: number | undefined, tools?: readonly ToolDefinition[],
 ): { first: number; usage: ContextUsage } {
   const overhead = promptTokens(system, tools);
+  const taskTokens = (messages: readonly Message[]) => conversationTokens(messages.filter(message => message.role === "context" && message.source === "task"));
+  const task = taskTokens(sessionContext) + taskTokens(current);
+  const breakdown = { ...overhead, ...(task > 0 && { task }) };
   let conversation = conversationTokens(sessionContext) + conversationTokens(current);
   if (window === undefined) {
-    return { first: 0, usage: { ...overhead, conversation: conversation + conversationTokens(history), omittedTurns: 0, overBudget: false } };
+    return { first: 0, usage: { ...breakdown, conversation: conversation + conversationTokens(history), omittedTurns: 0, overBudget: false } };
   }
   let remaining = contextBudget(window) - overhead.system - overhead.tools - conversation;
   const overBudget = remaining < 0;
@@ -73,7 +78,7 @@ function contextPlan(
     retained--;
     first = start;
   }
-  return { first, usage: { window, ...overhead, conversation, omittedTurns: retained, overBudget } };
+  return { first, usage: { window, ...breakdown, conversation, omittedTurns: retained, overBudget } };
 }
 
 export function previewContext(

@@ -65,6 +65,24 @@ test("unchanged inputs reference their original records and do not generate dupl
   }
 });
 
+test("RIPER preparation stays visible in the trace but is not replayed in the main chat", () => {
+  const store = new Store(":memory:");
+  try {
+    const phaseInput = [context("task", "isolated phase input")];
+    const preparation = save(store, "/riper Task", undefined, [], {
+      trace: { input: "/riper Task", riperIsolated: true, inputContext: phaseInput, messages: [], activity: [] },
+    });
+    save(store, "/execute", session("Execution"), [context("task", "task snapshot at approval")]);
+    assert.deepEqual(store.turnTrace("conversation", preparation.id).inputContext, phaseInput);
+    assert.deepEqual(store.history("conversation", true), [
+      { role: "user", content: "/execute" },
+      { role: "assistant", content: "Answer" },
+    ]);
+  } finally {
+    store.close();
+  }
+});
+
 test("the trace flags changed and removed inputs without hiding reintroduced catalogs", () => {
   const store = new Store(":memory:");
   try {

@@ -44,6 +44,7 @@ export type AgentTrace = {
   sessionInput?: SessionInputRecord;
   modelProfile?: ModelProfile;
   summaryOnly?: boolean;
+  riperIsolated?: boolean;
   messages: Message[];
   activity: ToolActivity[];
   memoryFolder?: string;

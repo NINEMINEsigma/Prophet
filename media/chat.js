@@ -94,12 +94,24 @@
     contextTimer = setTimeout(() => send("context", { request, question: question.value }), delay);
   }
 
-  function renderContext(usage, pending = false) {
+  function renderContext(usage, { scope, reason, pending = false } = {}) {
     const scroll = followScroll();
+    const isolated = Boolean(scope && scope.phase !== "execute");
+    const scopeLabel = scope ? t("chat.context.scope", {
+      phase: t(`chat.riper.phase.${scope.phase}`),
+      mode: t(isolated ? "chat.context.isolated" : "chat.context.main"),
+      timing: t(`chat.context.timing.${scope.timing}`),
+    }) : "";
+    const scopeNode = get("context-scope");
+    if (scopeNode) {
+      scopeNode.textContent = scopeLabel;
+      scopeNode.hidden = !scopeLabel;
+    }
     const total = usage ? usage.system + usage.tools + usage.conversation : 0;
     const percent = usage?.window ? total / usage.window * 100 : undefined;
     const summary = percent === undefined ? t("chat.context.title") : t("chat.context.summary", { percent: Math.round(percent) });
-    contextToggle.title = usage ? `${summary} · ${t("chat.context.total", { total: tokenCount.format(total), capacity: "" })}` : summary;
+    const tokens = usage ? t("chat.context.total", { total: tokenCount.format(total), capacity: "" }) : "";
+    contextToggle.title = [summary, scopeLabel, tokens].filter(Boolean).join(" · ");
     contextToggle.setAttribute("aria-label", contextToggle.title);
     contextToggle.classList.toggle("over-budget", Boolean(usage?.overBudget));
     get("context-ring").setAttribute("stroke-dasharray", `${Math.min(100, percent ?? 0)} 100`);
@@ -107,26 +119,37 @@
     get("context-breakdown").hidden = !usage;
     contextBar.hidden = percent === undefined;
     const note = get("context-note");
+    let noteText;
     if (usage) {
       get("context-percent").textContent = percent === undefined ? t("chat.context.estimated") : t("chat.context.percent", { percent: Math.round(percent) });
       const capacity = usage.window ? ` / ${tokenCount.format(usage.window)}` : "";
       get("context-total").textContent = t("chat.context.total", { total: tokenCount.format(total), capacity });
-      const categories = ["system", "tools", "conversation"];
-      categories.forEach((category, index) => {
-        const count = usage[category];
-        get(`context-${category}`).textContent = tokenCount.format(count);
+      const conversationLabel = get("context-conversation-label");
+      if (conversationLabel) conversationLabel.textContent = t(isolated ? "chat.context.phaseMessages" : "chat.context.conversation");
+      const taskLabel = get("context-task-label");
+      // The task is already included in conversation; split it out only for the display.
+      const task = taskLabel ? Math.max(0, Math.min(usage.task ?? 0, usage.conversation)) : 0;
+      if (taskLabel) taskLabel.hidden = !task;
+      const categories = [["system", usage.system], ["tools", usage.tools], ["conversation", usage.conversation - task]];
+      if (taskLabel) categories.push(["task", task]);
+      categories.forEach(([category, count], index) => {
+        const value = get(`context-${category}`);
+        value.textContent = tokenCount.format(count);
+        if (category === "task") value.hidden = !task;
         const segment = contextBar.children[index];
         segment.hidden = !count;
         segment.style.width = `${100 * count / Math.max(usage.window ?? 0, total, 1)}%`;
       });
-      note.textContent = usage.overBudget ? t("chat.context.note.overBudget")
+      noteText = usage.overBudget ? t("chat.context.note.overBudget")
         : usage.omittedTurns ? t("chat.context.note.omitted", { count: usage.omittedTurns,
           action: t(state.overflow === "summary" ? "chat.context.action.summarized" : "chat.context.action.excluded") })
           : usage.window === undefined ? t("chat.context.note.noWindow") : "";
     } else {
-      note.textContent = pending ? t("chat.context.note.estimating") : t("chat.context.note.unavailable");
+      noteText = t(reason === "no-model-request" ? "chat.context.note.noModelRequest"
+        : pending && reason !== "unavailable" ? "chat.context.note.estimating" : "chat.context.note.unavailable");
     }
-    note.hidden = !note.textContent;
+    if (note.textContent !== noteText) note.textContent = noteText;
+    note.hidden = !noteText;
     scroll();
   }
 
@@ -631,7 +654,7 @@
       start += list.length;
     }
   });
-  const workspaceLink = /^(?!\/)[^\\:#?\s]+(?:#L[1-9]\d*(?:-L?[1-9]\d*)?)?$/i;
+  const workspaceLink = /^(?!\/)(?:[^\\:#?\s]+(?:#[^\\#\s]+)?|#[^\\#\s]+)$/;
   const externalLink = /^(https?:\/\/|mailto:)/i;
 
   function workspaceDestination(url) {
@@ -1127,6 +1150,38 @@
     vscode.setState({ drafts });
   }
 
+  function riperStatusDetail({ phase, running, waiting }, memory) {
+    if (phase === "execute") {
+      if (memory) return t("chat.riper.executionMemory");
+      return t(running ? "chat.riper.executionRunning" : "chat.context.main");
+    }
+    if (running) return t("chat.riper.running");
+    if (phase === "awaiting-plan") return t("chat.riper.waiting.plan");
+    if (phase === "ready") return t("chat.riper.waiting.execute");
+    if (waiting === "answer") return t("chat.riper.waiting.answer");
+    if (waiting === "blockers") return t("chat.riper.waiting.blockers");
+    return t("chat.riper.paused");
+  }
+
+  function renderRunStatus() {
+    const { busy, riper, runPhase } = state;
+    const memory = busy && runPhase === "memory";
+    const running = riper ? riper.running || (riper.phase === "execute" && memory) : busy;
+    let label = busy ? t(memory ? "chat.status.memoryReview" : "chat.status.agentRunning") : "";
+    if (riper) {
+      label = t("chat.riper.status", { phase: t(`chat.riper.phase.${riper.phase}`), detail: riperStatusDetail(riper, memory) });
+    }
+    const runStatus = get("agent-run-status");
+    runStatus.classList.toggle("riper-status", Boolean(riper));
+    runStatus.classList.toggle("running", Boolean(running));
+    // One live region for both chat modes; repeated state snapshots need not be announced.
+    if (runStatus.textContent !== label) {
+      const scroll = followScroll();
+      runStatus.textContent = label;
+      scroll();
+    }
+  }
+
   function render(incoming) {
     const changed = state?.conversation !== incoming.conversation;
     const modelChanged = state?.selected !== incoming.selected;
@@ -1134,15 +1189,15 @@
     const wasEditing = state?.editing;
     const headChanged = state?.physicalHead !== incoming.physicalHead;
     const previousTurns = state?.turns;
+    const { contextScope: scope, contextUsage: usage } = incoming;
+    const previousScope = state?.contextScope;
+    const scopedContext = state?.riper || incoming.riper || previousScope || scope;
+    const contextChanged = state?.riper?.phase !== incoming.riper?.phase
+      || previousScope?.phase !== scope?.phase || previousScope?.timing !== scope?.timing
+      || (scopedContext && (wasBusy !== incoming.busy || state?.activeTurn !== incoming.activeTurn));
     state = incoming;
     trace?.update(state);
-    const runStatus = get("agent-run-status");
-    const runLabel = state.busy ? t(state.runPhase === "memory" ? "chat.status.memoryReview" : "chat.status.agentRunning") : "";
-    if (runStatus.textContent !== runLabel) {
-      const scroll = followScroll();
-      runStatus.textContent = runLabel;
-      scroll();
-    }
+    renderRunStatus();
     if (changed || wasEditing !== state.editing || state.busy) {
       pendingMention = undefined;
       question.readOnly = false;
@@ -1213,7 +1268,11 @@
     else renderSkillTokens();
     if (changed || !state.selected) showContext(false);
     contextToggle.hidden = !state.selected;
-    if (changed || modelChanged || state.contextUsage) renderContext(state.contextUsage, true);
+    if (changed || modelChanged || contextChanged || usage) {
+      // Never reuse a live snapshot after its run or phase has ended.
+      const stale = scope?.timing === "live" && (!state.busy || (state.riper && scope.phase !== state.riper.phase));
+      renderContext(stale ? undefined : usage, { scope: stale ? undefined : scope, pending: true });
+    }
     requestContext();
     updateSendButton();
     get("stop").hidden = !state.busy;
@@ -1274,7 +1333,7 @@
     if (data.type === "pending-review") renderPendingFiles(data.files);
     if (data.type === "context" && (state?.busy
       ? data.turn && data.turn === state.activeTurn
-      : data.request === contextRequest)) renderContext(data.usage);
+      : data.request === contextRequest)) renderContext(data.usage, { scope: data.scope, reason: data.reason });
     if ((data.type === "text" || data.type === "activity") && liveAnswers.has(data.turn)) {
       const scroll = followScroll();
       const live = liveAnswers.get(data.turn);

@@ -678,6 +678,7 @@ main {
   --context-prompt-color: var(--muted);
   --context-tools-color: var(--vscode-charts-purple, #a988de);
   --context-conversation-color: var(--accent);
+  --context-task-color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, var(--foreground)));
   flex: 0 1 auto;
   min-height: 0;
   min-width: 0;
@@ -711,6 +712,15 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
+#context-scope {
+  margin: 2px 0 0;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--outline);
+  color: var(--muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 #context-percent { color: var(--foreground); font-weight: 600; }
 
 #context-bar {
@@ -725,11 +735,13 @@ main {
 .context-system { --segment: var(--context-prompt-color); }
 .context-tools { --segment: var(--context-tools-color); }
 .context-conversation { --segment: var(--context-conversation-color); }
+.context-task { --segment: var(--context-task-color); }
 #context-bar span { flex: 0 0 auto; min-width: 2px; background: var(--segment); }
 
 #context-breakdown {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
+  overflow-wrap: anywhere;
   align-items: baseline;
   gap: 5px 12px;
   margin: 10px 0 0;
@@ -843,7 +855,20 @@ main {
   font-size: .9em;
 }
 
-#agent-run-status:not(:empty)::before {
+#agent-run-status.riper-status:not(:empty) {
+  min-width: 0;
+  margin-bottom: 5px;
+  padding: 4px 7px;
+  border: 1px solid var(--card-outline);
+  border-inline-start: 2px solid var(--accent);
+  border-radius: 5px;
+  background: var(--code-surface);
+  color: var(--foreground);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+#agent-run-status.running:not(:empty)::before {
   content: "";
   flex: none;
   width: 10px;
@@ -854,7 +879,7 @@ main {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  #agent-run-status:not(:empty)::before { animation: agent-run-spin .85s linear infinite; }
+  #agent-run-status.running:not(:empty)::before { animation: agent-run-spin .85s linear infinite; }
 }
 
 @keyframes agent-run-spin { to { transform: rotate(1turn); } }

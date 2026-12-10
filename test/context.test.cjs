@@ -17,6 +17,16 @@ test("the session prefix reserves space before selecting whole turns", () => {
   assert.equal(context.historyMessages, 2);
 });
 
+test("the task-file breakdown is part of conversation tokens, not a second charge", () => {
+  const item = { role: "context", source: "task", content: "Shared task text." };
+  const without = previewContext([], prompt, "sys", undefined);
+  const withTask = previewContext([], [...prompt, item], "sys", undefined);
+  assert.equal(withTask.task, withTask.conversation - without.conversation);
+  assert.ok(withTask.task > 0);
+  assert.equal(without.task, undefined);
+  assert.deepEqual(conversationContext([], [...prompt, item], "sys", undefined).usage, withTask);
+});
+
 test("validation and preview reject oversized required inputs instead of dropping the session prefix", () => {
   requireContext(prompt, "sys", 50);
   assert.equal(previewContext([], prompt, "sys", 50, undefined, [], sessionContext).overBudget, true);

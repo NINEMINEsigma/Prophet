@@ -48,6 +48,7 @@ Prophet 的聊天侧栏、设置页和内联审阅提供简体中文和 English 
 - **流式回复**。模型端点通过 SSE 返回的文本会随生成显示。展开工具卡片可查看请求参数和输出。文件改动显示 Diff，文件读取显示行号，计划显示步骤状态。点击 **Raw** 可切换到原始参数和工具输出。端点返回完整 JSON 时，侧栏会标明返回方式。
 - **审阅 Agent 修改**。`replace_text` 和 `create_file` 执行后，Prophet 自动打开可编辑的单列审阅页。红底显示被删除的原文，绿底标出当前文件中的新增行。可直接编辑当前文件并用 `Ctrl+S` 或 `⌘S` 保存，用 `Alt+↑` 和 `Alt+↓` 在改动块之间跳转。改动块、聊天侧栏每个文件的行尾和列表顶部都提供 **✓** 保留和 **×** 撤销。与手动编辑重叠的改动会标为冲突，由你决定保留或手动处理。待审阅状态按工作区保存。
 - **工作区提示词**。打开、重载受信任的工作区或手动刷新时，如果缺少 `.prophet/`，Prophet 会创建它并写入系统提示词 `.prophet/system/agent.md` 和每个工具的 `.prophet/tools/<工具名>.md`。已有目录中的默认文件被删除后，Prophet 会用内置模板补回缺失文件，保留已有文件。留空的文件在请求中使用内置默认提示词。
+- **工作区记忆**。初始化或刷新时，Prophet 会补建缺失的 `.prophet/.gitignore`，用 `/memory/` 忽略 `.prophet/memory/`。已有的 `.gitignore` 不会被修改，已被 Git 跟踪的文件也不会自动取消跟踪。
 - **刷新提示词**。可以请 Agent 编辑提示词文件。保存 Markdown 后，在命令面板运行 **Prophet: Refresh Workspace Prompts**，新请求会使用刷新后的内容。在多根工作区中，命令刷新当前编辑器所属的根目录，找不到所属根目录时使用第一个。工具文件开头是工具说明，形如 `` ## Parameter `folder` `` 的小节用于填写参数说明，请保留参数名。
 - **工作区 Skills**。在受信任的工作区，将 skill 放在 `.prophet/skills/<skill-name>/SKILL.md` 或 `.agents/skills/<skill-name>/SKILL.md`，并在 YAML 文件头填写 `name` 和 `description`。同名时优先使用 `.prophet/skills`。在聊天输入框键入 `/` 或 `$` 打开技能列表，继续输入可筛选。按 Enter、Tab 或点击候选项可插入技能标签，发送时加载完整指令。列表底部的 **Manage Skills** 会打开 **Prophet 设置 → Skills**，显示工作区、技能来源和扫描提示。多根工作区的聊天目录选择与 Agent 工具一致。
 - **TAB 补全**。在模型管理页点击 **用于 TAB 补全** 选择模型。在受信任工作区的文件里，按 `Alt+\`（macOS 上为 `Option+\`）、点击右下角的 **智能 Tab**，或运行 **Prophet: Trigger Smart Tab** 可立即请求建议。打开 **自动 TAB 补全** 后，输入停顿时也会请求建议。右下角会显示等待、生成和请求结果，出现灰色行内建议后可按 `Tab` 接受。请求会发送光标附近的文本给所选模型。

@@ -323,7 +323,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       id: tab.conversation, title: titles.get(tab.conversation) ?? t("chat.tab.untitled"), busy: tab.busy,
     }));
     const models = this.store.models().map(({ id, label }) => ({ id, label }));
-    const turns = current ? this.store.turns(current.id, this.limit) : [];
+    const page = current ? this.store.turnPage(current.id, this.limit) : undefined;
     this.post({
       type: "state", models, tabs, autoApprove: this.autoApproveTerminal(),
       immediateCommands: builtinCommands.filter(item => item.immediate).map(item => item.name), overflow: this.overflow(), selected: this.models.selected("chat")?.id,
@@ -331,9 +331,9 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       images: this.attachment?.images, attachment: this.attachment?.label,
       referenceTokens: this.attachment?.references?.map(ref => ref.token) ?? [], pendingReferences: this.pendingReferences,
       activeTurn: this.activeTurn, contextUsage: this.activeContext, draft,
-      editing: this.edit?.target.id, physicalHead: turns.length ? this.store.headTurnId(this.conversation) : undefined,
-      hasEarlier: current ? this.store.turnCount(current.id) > this.limit : false,
-      turns,
+      editing: this.edit?.target.id, physicalHead: page?.physicalHead,
+      hasEarlier: (page?.count ?? 0) > this.limit,
+      turns: page?.turns ?? [],
     });
   }
 
@@ -1045,7 +1045,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       this.refresh(!memory);
       this.owner?.saveTabs();
       const result = await runAgent(model, secret, startedTurn.history, startedTurn.inputSystem ?? "", agent, agentTools, {
-        ...shared, sessionId: conversation, summarizeNow, images: attachment?.images,
+        ...shared, sessionId: conversation, summarizeNow, requireReviewParent: Boolean(memory), images: attachment?.images,
         inputContext: startedTurn.inputContext, sessionContext: startedTurn.sessionContext,
         summaryCache: memory ? undefined : this.summaryCache, onCache: cache => { if (!memory) this.summaryCache = cache; },
         onSummary: () => {

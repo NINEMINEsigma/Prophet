@@ -145,6 +145,59 @@ test("overflow summarizes only the omitted history and keeps the session prefix 
     { role: "user", content: "Current question" }]);
 });
 
+test("a truncated memory review makes no decision request and runs no tools", async () => {
+  const model = config("/review-truncated", "openai-chat", { contextWindow: 1000 });
+  const history = [{ role: "user", content: "Parent" }, { role: "assistant", content: "x".repeat(4000) }];
+  const trace = { input: "Review", messages: [], activity: [] };
+  const requests = [];
+  await assert.rejects(runAgent(model, {}, history, "System", trace, {
+    definitions: [], run: () => assert.fail("unexpected review tool"),
+  }, {
+    requireReviewParent: true, onRequest: request => requests.push(request), onActivity() {}, onOmitted() {},
+  }), /parent turn is missing from the model context/);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(trace.messages, []);
+  assert.deepEqual(trace.activity, []);
+});
+
+test("a memory review stops before a later decision when a tool result displaces its parent", async () => {
+  const model = config("/review-continuation", "openai-chat", { contextWindow: 1000 });
+  const history = [{ role: "user", content: "Older" }, { role: "assistant", content: "o".repeat(4000) },
+    { role: "user", content: "Parent" }, { role: "assistant", content: "p".repeat(1800) }];
+  const requests = [];
+  const calls = [];
+  fixtures.set("/review-continuation", (_, response) => {
+    response.end(JSON.stringify({ choices: [{ message: { tool_calls: [{ id: "read", type: "function",
+      function: { name: "read_file", arguments: "{}" } }] }, finish_reason: "tool_calls" }] }));
+  });
+  await assert.rejects(runAgent(model, {}, history, "System", { input: "Review", messages: [], activity: [] }, {
+    definitions: [{ name: "read_file", description: "Read memory", parameters: { type: "object", properties: {} } }],
+    run: async call => { calls.push(call.name); return { text: "r".repeat(2200) }; },
+  }, {
+    requireReviewParent: true, maxModelRequestsPerTurn: 2, onRequest: request => requests.push(request), onActivity() {}, onOmitted() {},
+  }), /parent turn is missing from the model context/);
+  assert.deepEqual(requests.map(request => request.historyMessages), [2]);
+  assert.deepEqual(calls, ["read_file"]);
+});
+
+test("a memory review may decide using a generated summary covering its parent", async () => {
+  const model = config("/review-summary", "openai-chat", { contextWindow: 1000 });
+  const history = [{ role: "user", content: "Parent" }, { role: "assistant", content: "Parent answer " + "p".repeat(2400) }];
+  const sent = [];
+  fixtures.set("/review-summary", (_, response, body) => {
+    sent.push(body.messages);
+    response.end(JSON.stringify({ choices: [{ message: { content: sent.length === 1 ? "Parent summary" : "Unchanged" } }] }));
+  });
+  const result = await runAgent(model, {}, history, "System", { input: "Review", messages: [], activity: [] }, undefined, {
+    sessionContext: [{ role: "context", source: "skill_catalog", content: "s".repeat(1600) }],
+    requireReviewParent: true, summarize: true, summaryPrompt: "Summarize", onActivity() {}, onOmitted() {},
+  });
+  assert.equal(result.text, "Unchanged");
+  assert.equal(sent.length, 2);
+  assert.match(sent[0].at(-1).content, /Parent answer/);
+  assert.match(sent[1].at(-2).content, /Parent summary/);
+});
+
 test("Chat Completions handles fragmented UTF-8, usage and auth", async () => {
   fixtures.set("/chat", async (request, response, body) => {
     assert.equal(request.headers.authorization, "Bearer fixture-key");

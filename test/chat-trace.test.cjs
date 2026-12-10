@@ -132,8 +132,10 @@ test("a hidden review invalidates only its parent and its system branch expands 
   invalidate();
   invalidate();
   flush();
-  const branch = { id: "review", modelLabel: "Memory model", request: "Injected instructions", answer: "", status: "running", outcome: "unchanged" };
+  const branch = { id: "review", modelLabel: "Memory model", request: "Injected instructions", answer: "", status: "running", outcome: "retained" };
   record("parent", 2, [], [branch]);
+  assert.match(labels(list).at(-1), /status\.running/);
+  assert.doesNotMatch(labels(list).at(-1), /memory\.(retained|unchanged)/);
   get("view-chat").click();
   update(ids);
   update(ids);
@@ -145,7 +147,7 @@ test("a hidden review invalidates only its parent and its system branch expands 
   assert.match(labels(list).at(-4), /A-parent/);
   const [request, reply, notice] = buttons(list).slice(-3);
   assert.deepEqual(selectedBlocks(notice), ["Write failed"]);
-  assert.match(request.getAttribute("aria-label"), /category.context.*memory.request.*Memory model.*status.failed.*memory.unchanged.*memory.partial/);
+  assert.match(request.getAttribute("aria-label"), /category.context.*memory.request.*Memory model.*status.failed.*memory.retained.*memory.partial/);
   assert.deepEqual(selectedBlocks(request), [branch.request]);
   assert.match(reply.getAttribute("aria-label"), /category.output.*trace.assistant/);
   assert.deepEqual(selectedBlocks(reply), ["Review answer"]);

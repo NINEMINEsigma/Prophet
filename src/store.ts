@@ -25,6 +25,39 @@ const visibleTurn = `json_type(agent, '$.memorySource') IS NOT 'text'`;
 const hasAssembly = `(json_type(agent, '$.sessionInput') = 'object' OR json_type(agent, '$.inputSystem') = 'text')
   AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0 AND ${visibleTurn}`;
 
+// A retry can correct the memory-root prefix or separators, but the region and
+// entire entry path must identify the file. A basename alone is not evidence.
+function memoryReadTarget(item: ToolActivity): string | undefined {
+  if (!item.request) return undefined;
+  try {
+    const args = JSON.parse(item.request.arguments);
+    if (typeof args?.path !== "string" || (args.folder !== undefined && typeof args.folder !== "string")) return undefined;
+    const path = args.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    const match = /^(?:(?:\.prophet\/)?memory\/)?((?:profile|people|topics|lessons|events)\/(?:MEMORY\.md|details\/[^/\r\n]+\.md))$/.exec(path);
+    return match ? JSON.stringify([args.folder, match[1]]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function memoryReadsResolved(activity: readonly ToolActivity[]): boolean {
+  const pending = new Set<string>();
+  for (const item of activity) {
+    if (item.name !== "read_file") return false;
+    if (item.status === "failed") {
+      const target = memoryReadTarget(item);
+      if (!target) return false;
+      pending.add(target);
+    } else if (item.status === "complete") {
+      if (pending.size) {
+        const target = memoryReadTarget(item);
+        if (target) pending.delete(target);
+      }
+    } else return false;
+  }
+  return pending.size === 0;
+}
+
 function assemblyRecord(row: Record<string, unknown>): SessionInputRecord | undefined {
   if (typeof row.record === "string") return JSON.parse(row.record) as SessionInputRecord;
   if (typeof row.system === "string") return legacySessionRecord({ inputSystem: row.system,
@@ -198,8 +231,8 @@ export class Store {
     this.db.close();
   }
 
-  private transaction<T>(operation: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
+  private transaction<T>(operation: () => T, mode: "IMMEDIATE" | "DEFERRED" = "IMMEDIATE"): T {
+    this.db.exec(`BEGIN ${mode}`);
     try {
       const result = operation();
       this.db.exec("COMMIT");
@@ -269,6 +302,15 @@ export class Store {
 
   turnCount(conversation: string): number {
     return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM turns WHERE conversation = ? AND ${visibleTurn}`).get(conversation)?.count);
+  }
+
+  turnPage(conversation: string, limit: number) {
+    // The head guards edits to the displayed turns, so it must come from the same snapshot.
+    return this.transaction(() => ({
+      turns: this.turns(conversation, limit),
+      physicalHead: this.headTurnId(conversation),
+      count: this.turnCount(conversation),
+    }), "DEFERRED");
   }
 
   turns(conversation: string, limit = -1): Turn[] {
@@ -516,9 +558,7 @@ export class Store {
         FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT 1`).get(conversation);
       if (!head || head.id !== id || head.status !== "complete") return false;
       const trace = decodeAgent(head.agent);
-      if (!trace || trace.memorySource !== source || trace.activity.some(item => item.name !== "read_file" || item.status === "running")) return false;
-      // A failed read may be retried with a corrected path. Keep the review if the last read still failed.
-      if (trace.activity.at(-1)?.status === "failed") return false;
+      if (!trace || trace.memorySource !== source || !memoryReadsResolved(trace.activity)) return false;
       // The displayed answer can include commentary from earlier tool iterations. Only the final reply decides.
       const final = trace.messages.at(-1);
       const decision = final ? (final.role === "assistant" && !final.calls?.length ? final.content : "") : String(head.answer);

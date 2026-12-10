@@ -138,6 +138,7 @@ export async function runAgent(
     readonly sessionContext?: readonly ContextMessage[];
     readonly summarize?: boolean;
     readonly summarizeNow?: boolean;
+    readonly requireReviewParent?: boolean;
     readonly summaryPrompt?: string;
     readonly summaryCache?: SummaryCache;
     readonly onCache?: (cache: SummaryCache) => void;
@@ -179,6 +180,8 @@ export async function runAgent(
     options.onText?.(summary);
     return { text: summary, usage, stopReason: undefined };
   }
+  // beginTurn pins the review source as the head; its segment starts at the last history user message.
+  const parentStart = options.requireReviewParent ? history.findLastIndex(message => message.role === "user") : -1;
   let covered = 0;
   let continuationStart = 0;
   let summary = "";
@@ -223,6 +226,13 @@ export async function runAgent(
     if (omittedTurns > omitted) {
       omitted = omittedTurns;
       options.onOmitted(omittedTurns);
+    }
+    if (options.requireReviewParent) {
+      const parentRetained = history.length - context.historyMessages <= parentStart;
+      const parentSummarized = summaryInput && summarySource === "generated" && covered === history.length;
+      if (parentStart < 0 || (!parentRetained && !parentSummarized)) {
+        throw new Error("Automatic memory review stopped: the parent turn is missing from the model context and was not summarized.");
+      }
     }
     let hasText = false;
     const continuationMessages = trace.messages.length - continuationStart;

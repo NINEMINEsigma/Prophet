@@ -378,7 +378,7 @@
         record?.question ?? branch.request, imageNote);
       item.status = status;
       item.meta = [branch ? t("chat.trace.memory.title") : t("chat.trace.session.turn", { sequence: record.sequence }), model,
-        status !== "complete" && t(`chat.trace.status.${status}`), branch && t(`chat.trace.memory.${branch.outcome}`), item.meta].filter(Boolean).join(" · ");
+        status !== "complete" && t(`chat.trace.status.${status}`), branch && branch.status !== "running" && t(`chat.trace.memory.${branch.outcome}`), item.meta].filter(Boolean).join(" · ");
       return item;
     }
 

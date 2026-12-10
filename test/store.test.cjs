@@ -107,6 +107,10 @@ test("only a clean final memory decision can discard a review with tool activity
   }
 });
 
+function memoryRead(id, status, path) {
+  return { name: "read_file", title: `Read ${path}`, status, request: { id, arguments: JSON.stringify({ path }) } };
+}
+
 test("a confirmed no-op after a corrected memory read leaves only the parent and its trace branch", () => {
   const store = new Store(":memory:");
   try {
@@ -116,7 +120,8 @@ test("a confirmed no-op after a corrected memory read leaves only the parent and
     const content = "PROPHET_MEMORY_UNCHANGED";
     const requests = [{ round: 1, purpose: "reply", at: 123, inputUser: "Review" }];
     const timeline = [{ kind: "tool", index: 0 }, { kind: "tool", index: 1 }, { kind: "text", text: content }];
-    const activity = ["failed", "complete"].map(status => ({ name: "read_file", status }));
+    const activity = [memoryRead("r1", "failed", "topics/MEMORY.md"),
+      memoryRead("r2", "complete", ".prophet/memory/topics/MEMORY.md")];
     store.checkpoint(review, content, {}, 1, "complete", undefined, {
       input: "Review", messages: [{ role: "assistant", content }], activity, requests, timeline,
     });
@@ -127,6 +132,33 @@ test("a confirmed no-op after a corrected memory read leaves only the parent and
     assert.deepEqual(branch.record.requests, requests);
     assert.deepEqual(branch.record.timeline, timeline);
     assert.deepEqual(branch.record.activity, activity);
+  } finally {
+    store.close();
+  }
+});
+
+test("each failed memory target needs its own later successful read", () => {
+  const store = new Store(":memory:");
+  const topics = ".prophet/memory/topics/MEMORY.md";
+  const lessons = ".prophet/memory/lessons/MEMORY.md";
+  const content = "PROPHET_MEMORY_UNCHANGED";
+  try {
+    for (const [reads, discard] of [
+      [[["failed", topics], ["complete", lessons]], false],
+      [[["failed", topics], ["failed", lessons], ["complete", lessons]], false],
+      [[["failed", topics], ["failed", lessons], ["complete", lessons], ["complete", topics]], true],
+      [[["failed", "MEMORY.md"], ["complete", topics]], false],
+      [[["failed", undefined], ["complete", topics]], false],
+    ]) {
+      const parent = store.beginTurn("workspace", "session", "Question", undefined, model).id;
+      store.checkpoint(parent, "OK", {}, 1, "complete");
+      const review = store.beginTurn("workspace", "session", "Review", undefined, model, { memorySource: parent }).id;
+      const activity = reads.map(([status, path], i) => memoryRead(`r${i}`, status, path));
+      store.checkpoint(review, content, {}, 1, "complete", undefined, {
+        input: "Review", messages: [{ role: "assistant", content }], activity,
+      });
+      assert.equal(store.discardMemoryTurn("session", review, parent), discard, JSON.stringify(reads));
+    }
   } finally {
     store.close();
   }

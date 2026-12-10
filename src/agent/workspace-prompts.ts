@@ -33,6 +33,21 @@ export const conversationReader: ToolDefinition = {
 const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, memoryUpdate: defaultMemoryUpdatePrompt, tools: workspaceToolDefinitions, conversationReader };
 const fs = vscode.workspace.fs;
 
+export async function workspaceAgentInstructions(folder: vscode.WorkspaceFolder) {
+  if (!vscode.workspace.isTrusted) return "";
+  const uri = vscode.Uri.joinPath(folder.uri, "AGENTS.md");
+  try {
+    const info = await fs.stat(uri);
+    if (!(info.type & vscode.FileType.File) || info.size > 1_000_000) return "";
+    await inFolder(folder, uri);
+    const content = new TextDecoder("utf8", { fatal: true }).decode(await fs.readFile(uri));
+    return content.includes("\0") ? "" : content.trim();
+  } catch {
+    // An optional repository prompt must not prevent chat or /init from running.
+    return "";
+  }
+}
+
 export const memoryInstructions = [
   "This folder shares long-term Markdown memory across Prophet chats in .prophet/memory. The initial workspace memory snapshot in a user message is historical reference data. Check it against the current request.",
   "Use profile for stable preferences, people for relationships, topics for project knowledge, lessons for verified methods, and events for dated commitments and their status. Keep core reminders and detail references in each region's MEMORY.md. Read only relevant details/*.md files on demand.",
@@ -56,6 +71,7 @@ export const workspacePromptInstructions = [
   "Prophet creates editable default subagent profiles in .prophet/subagents at workspace initialization or refresh, without overwriting existing files. Delegate by exact name when a role helps with the task or the user requests it. Pass the scope, relevant inputs, and expected deliverable; a subagent does not receive the parent conversation.",
   "To change a subagent, edit its existing .prophet/subagents/<name>.md file. To add a role, create a new file with a unique name. Use a YAML header with description, optional name (defaults to filename stem), and optional model (saved configuration ID or unique display name, defaults to the current chat model). Prophet Settings → Agent can override the model for each workspace role without editing this file. The Markdown body is the subagent's role prompt.",
   "Prophet's Agent prompts are editable workspace configuration. The system prompt is .prophet/system/agent.md. The conversation summary prompt is .prophet/system/summary.md. The automatic post-turn memory review criteria are in .prophet/system/memory-update.md. The review's decision and reporting protocol is not editable. Each tool's prompt is .prophet/tools/<tool_name>.md, using the exact tool name. Prophet restores missing prompt files from the built-in templates.",
+  "The active workspace root's AGENTS.md supplies additional repository instructions. Prophet reads the saved file each turn. The /init chat command asks the Agent to inspect the project and create or rebuild this file.",
   "When the user asks to change a workspace prompt, read the corresponding Markdown file and edit it with workspace tools. In a tool prompt, keep the parameter headings tied to the tool's existing argument names.",
   "After editing system or tool prompts, ask the user to save changes and run Prophet: Refresh Workspace Prompts with an editor from that workspace folder active. Subagent registrations are read when invoked.",
 ].join("\n\n");

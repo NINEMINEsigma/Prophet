@@ -1,8 +1,10 @@
 import * as vscode from "vscode";
 import { inFolder, readWorkspaceFile, uriFor } from "./agent/tools";
+import { t } from "./i18n";
 
 export const builtinCommands = [
   { name: "summarize", description: "Summarize this conversation using the workspace summary prompt." },
+  { name: "init", get description() { return t("chat.command.init.description"); } },
   { name: "yolo", immediate: true, description: "Toggle automatic terminal approval for this conversation." },
   { name: "new", immediate: true, description: "Open a new conversation tab." },
   { name: "history", immediate: true, description: "Open conversation history." },
@@ -36,8 +38,23 @@ export async function commandCatalog(folder?: vscode.WorkspaceFolder) {
   return [...builtinCommands, ...names.map(name => ({ name, description: `${directory}/${name}.md` }))];
 }
 
+const initPrompt = [
+  "Create or rebuild AGENTS.md at the root of the active workspace folder (the default folder for workspace tools). Work only in that folder.",
+  "Inspect the repository's layout, documentation, and relevant build, test, and tooling configuration. Read the existing root AGENTS.md before editing if it exists. Preserve still-applicable project-specific guidance and correct outdated entries based on evidence in the repository.",
+  "Write concise Markdown instructions for future coding agents: key paths, real development and verification commands, and important conventions or constraints. Do not invent rules or include secrets.",
+  "Use create_file if AGENTS.md is missing or replace_text to update it in place. Do not delete it first, change other files, or just print a draft. Report what changed and note any unsaved edits.",
+].join("\n\n");
+
 export async function expandCommand(input: string, folder?: vscode.WorkspaceFolder) {
   const command = slashInvocation(input);
+  if (command?.name === "init") {
+    if (command.args) throw new Error(t("ext.chat.error.commandArgs", { name: command.name }));
+    if (!folder || !vscode.workspace.isTrusted) throw new Error(t("ext.chat.error.initWorkspace"));
+    if (vscode.workspace.fs.isWritableFileSystem(folder.uri.scheme) === false) {
+      throw new Error(t("ext.chat.error.initReadOnly"));
+    }
+    return initPrompt;
+  }
   if (!command || !folder || !vscode.workspace.isTrusted || builtinCommands.some(item => item.name === command.name)) return input;
   if (!(await commandNames(folder)).includes(command.name)) return input;
   const path = `${directory}/${command.name}.md`;

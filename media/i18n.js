@@ -302,7 +302,8 @@
     ["chat.help.input.title", "输入与引用", "Input and references"],
     ["chat.help.reference", "@ — 引用文件、目录或历史对话。输入关键字筛选，方向键选择，Enter 插入。", "@ — Reference files, folders or past conversations. Type to filter, use the arrow keys and press Enter."],
     ["chat.help.skill", "$ — 调用工作区技能，即 .prophet/skills 或 .agents/skills 下的 SKILL.md。", "$ — Use a workspace skill: a SKILL.md under .prophet/skills or .agents/skills."],
-    ["chat.help.command", "/ — 在输入框开头输入可运行命令。内置 summarize、yolo、new、history、settings；工作区命令来自 .prophet/commands/<名称>.md。", "/ — Type at the start of the box to run a command. Built-ins: summarize, yolo, new, history, settings. Workspace commands come from .prophet/commands/<name>.md."],
+    ["chat.help.command", "/ — 在输入框开头输入可运行命令。内置 init、summarize、yolo、new、history、settings；工作区命令来自 .prophet/commands/<名称>.md。", "/ — Type at the start of the box to run a command. Built-ins: init, summarize, yolo, new, history, settings. Workspace commands come from .prophet/commands/<name>.md."],
+    ["chat.command.init.description", "让 Agent 检查项目并创建或重建工作区根目录的 AGENTS.md。", "Ask the Agent to inspect the project and create or rebuild AGENTS.md at the workspace root."],
     ["chat.help.attach", "在编辑器中选中内容后按 Ctrl+Alt+L（macOS 为 ⌘⌥L），或把文件从资源管理器拖进输入框。", "Select text in the editor and press Ctrl+Alt+L (⌘⌥L on macOS), or drag files from the Explorer into the composer."],
     ["chat.help.image", "可以直接粘贴 PNG、JPEG、WebP 或 GIF 图片，单张不超过 5 MiB。", "Paste PNG, JPEG, WebP or GIF images directly, up to 5 MiB each."],
     ["chat.help.keys.title", "快捷键", "Shortcuts"],
@@ -319,7 +320,7 @@
     ["chat.help.agent.review", "Agent 的文件改动会进入待审阅列表，可以按文件或按改动块保留、撤销。", "Agent file changes appear in Pending changes, where you can keep or undo them per file or per block."],
     ["chat.help.agent.context", "输入框旁的圆环显示上下文占用。点开后可切换超出窗口时的处理方式。", "The ring next to the composer shows context usage. Open it to choose what happens when the window overflows."],
     ["chat.help.workspace.title", "工作区配置", "Workspace configuration"],
-    ["chat.help.workspace.prompts", ".prophet/system/agent.md、.prophet/system/summary.md、.prophet/tools/<工具名>.md — 可编辑的 Agent 提示词。修改后运行 Prophet: Refresh Workspace Prompts。", ".prophet/system/agent.md, .prophet/system/summary.md, .prophet/tools/<tool>.md — editable Agent prompts. Run Prophet: Refresh Workspace Prompts after editing."],
+    ["chat.help.workspace.prompts", "根目录 AGENTS.md — 补充 Agent 提示词，保存后下一轮生效；用 /init 创建或重建。.prophet/system/agent.md、.prophet/system/summary.md 和 .prophet/tools/<工具名>.md 修改后仍需运行 Prophet: Refresh Workspace Prompts。", "Root AGENTS.md supplies additional Agent instructions. Saved changes apply on the next turn; use /init to create or rebuild it. For changes to .prophet/system/agent.md, .prophet/system/summary.md, or .prophet/tools/<tool>.md, run Prophet: Refresh Workspace Prompts."],
     ["chat.help.workspace.memory", ".prophet/memory/ — 跨会话共享的 Markdown 记忆。模型会自动判断哪些信息值得长期保留。", ".prophet/memory/ — Markdown memory shared across conversations. The model automatically decides what is worth keeping."],
 
     // Extension-host chat dialogs and notices
@@ -363,6 +364,8 @@
     ["ext.chat.error.commandArgs", "/{name} 不接受参数。", "/{name} takes no arguments."],
     ["ext.chat.error.editBusy", "请先完成当前消息的编辑，再执行聊天操作。", "Finish editing the message before running a chat action."],
     ["ext.chat.error.summarizeEmpty", "请先发送一条消息，再总结这段会话。", "Send a message before summarizing this conversation."],
+    ["ext.chat.error.initWorkspace", "请在受信任的工作区文件夹中运行 /init。", "Run /init in a trusted workspace folder."],
+    ["ext.chat.error.initReadOnly", "当前工作区为只读，无法用 /init 重建 AGENTS.md。", "This workspace is read-only. /init cannot rebuild AGENTS.md."],
     ["ext.chat.error.empty", "请输入消息。", "Enter a message."],
     ["ext.chat.error.noModel", "请先添加模型再开始聊天。", "Add a model to start chatting."],
     ["ext.chat.error.changed", "这段会话已在其他窗口中发生变化。请查看最新消息后重试。", "This conversation changed in another window. Review the latest messages and try again."],

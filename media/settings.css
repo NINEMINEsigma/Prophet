@@ -148,7 +148,9 @@
 #skills-status:not(:empty) { margin: 10px 0 14px; }
 #skills-issues { margin-top: 24px; }
 #skills-list strong, #skills-issues strong { overflow-wrap: anywhere; }
-#skills-folder, #subagent-folder { max-width: min(45vw, 250px); }
+#skills-folder, #subagent-folder, #memory-folder { max-width: min(45vw, 250px); }
+#memory-status:not(:empty) { margin: 10px 0 14px; }
+#memory-list strong { overflow-wrap: anywhere; }
 
 .subagent-status:not(:empty) { margin-top: 10px; }
 #subagent-models, #subagent-issues { margin-top: 10px; }

@@ -31,6 +31,10 @@
           <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2h7l3 3v9H3z"/><path d="M10 2v3h3"/><path d="M5.5 8.5h5"/><path d="M5.5 11h5"/></svg>
           <span data-i18n="settings.nav.skills">Skills</span>
         </button>
+        <button type="button" data-page="memory">
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h4l1 1h5v9H3z"/><path d="M5 7h6m-6 3h6"/></svg>
+          <span data-i18n="settings.memory.title">Memory</span>
+        </button>
         <button type="button" data-page="models">
           <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 2h6v3H5z"/><path d="M2 9h12v5H2z"/><path d="M8 5v4"/></svg>
           <span data-i18n="settings.nav.models">模型</span>
@@ -194,6 +198,18 @@
           <h2 data-i18n="settings.skills.issues">扫描提示</h2>
           <div id="skills-issue-list" class="settings-card"></div>
         </div>
+      </section>
+      <section id="page-memory" class="settings-page" aria-labelledby="memory-title" hidden>
+        <header class="settings-heading">
+          <h1 id="memory-title" data-i18n="settings.memory.title">Memory</h1>
+          <div class="setting-actions">
+            <select id="memory-folder" aria-label="工作区根目录" data-i18n-aria="settings.folder" hidden></select>
+            <button type="button" id="memory-refresh" disabled data-i18n="settings.calls.refresh">刷新列表</button>
+          </div>
+        </header>
+        <p class="skills-path" data-i18n="settings.memory.description">在编辑器中打开工作区 .prophet/memory 下的记忆文件。</p>
+        <p id="memory-status" role="status"></p>
+        <div id="memory-list"></div>
       </section>
       <section id="page-calls" class="settings-page" aria-labelledby="calls-title" hidden>
         <header class="settings-heading">

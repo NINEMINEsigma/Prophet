@@ -397,8 +397,8 @@
     ["settings.page.title", "Prophet 设置", "Prophet Settings"],
     ["settings.nav.label", "Prophet 设置", "Prophet Settings"],
     ["settings.nav.general", "常规", "General"],
-    ["settings.nav.agent", "Agent", "Agent"],
-    ["settings.nav.skills", "Skills", "Skills"],
+    ["settings.nav.agent", "代理", "Agent"],
+    ["settings.nav.skills", "技能", "Skills"],
     ["settings.nav.models", "模型", "Models"],
     ["settings.nav.calls", "调用记录", "Calls"],
     ["settings.nav.usage", "用量", "Usage"],
@@ -431,7 +431,7 @@
     ["settings.general.dataDirectory.hint", "留空使用默认位置。更改后需重载 VS Code 窗口。", "Leave blank to use the default location. Reload the VS Code window after changing it."],
 
     // Settings: agent
-    ["settings.agent.title", "Agent", "Agent"],
+    ["settings.agent.title", "代理", "Agent"],
     ["settings.agent.execution", "执行", "Execution"],
     ["settings.agent.autoApprove", "默认自动批准终端命令", "Auto-approve terminal commands by default"],
     ["settings.agent.autoApprove.hint", "开启后，会话可以直接运行终端命令。发送 /yolo 可单独切换当前会话的权限。", "Conversations can run terminal commands without a prompt. Send /yolo to toggle the current conversation."],
@@ -460,7 +460,7 @@
     ["settings.subagents.issues", "角色注册提示", "Role registration issues"],
 
     // Settings: skills
-    ["settings.skills.title", "Skills", "Skills"],
+    ["settings.skills.title", "技能", "Skills"],
     ["settings.skills.rescan", "重新扫描", "Rescan"],
     ["settings.skills.scanning", "正在扫描工作区技能…", "Scanning workspace skills…"],
     ["settings.skills.noFolder", "未打开工作区。", "No workspace open."],
@@ -469,6 +469,20 @@
     ["settings.skills.open", "打开文件", "Open file"],
     ["settings.skills.open.aria", "打开 {name} 的 SKILL.md", "Open the SKILL.md for {name}"],
     ["settings.skills.issues", "扫描提示", "Scan notes"],
+    ["settings.memory.title", "记忆", "Memory"],
+    ["settings.memory.description", "在编辑器中打开工作区 .prophet/memory 下的记忆文件。", "Open memory files from the workspace’s .prophet/memory directory in the editor."],
+    ["settings.memory.loading", "正在读取记忆文件列表…", "Loading memory files…"],
+    ["settings.memory.untrusted", "工作区未受信任，未加载记忆文件。", "Memory files not loaded: workspace is untrusted."],
+    ["settings.memory.none", "该工作区还没有记忆文件。", "No memory files in this workspace yet."],
+    ["settings.memory.incomplete", "有些目录无法读取，列表可能不完整。", "Some folders could not be read. The list may be incomplete."],
+    ["settings.memory.open", "打开文件", "Open file"],
+    ["settings.memory.open.aria", "打开 {path}", "Open {path}"],
+    ["settings.memory.unavailable", "无法打开记忆文件。它可能已被移动或删除，或当前不可访问。", "Could not open the memory file. It may have moved, been deleted, or become inaccessible."],
+    ["settings.memory.profile", "偏好（profile）", "Profile"],
+    ["settings.memory.people", "人物（people）", "People"],
+    ["settings.memory.topics", "主题（topics）", "Topics"],
+    ["settings.memory.lessons", "经验（lessons）", "Lessons"],
+    ["settings.memory.events", "事件（events）", "Events"],
 
     // Settings: calls
     ["settings.calls.title", "调用记录", "Calls"],

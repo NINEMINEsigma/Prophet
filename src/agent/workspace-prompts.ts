@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { asObject } from "../models";
 import type { ToolDefinition } from "../provider-tools";
+import { memoryRegions } from "./memory-tools";
 import { defaultMemoryUpdatePrompt, legacyMemoryUpdatePrompt } from "./memory-update-prompt";
 import { defaultSummaryPrompt } from "./summary-prompt";
 import { agentPrompt } from "./prompt";
@@ -31,7 +32,6 @@ export const conversationReader: ToolDefinition = {
 
 const defaultPrompts: AgentPrompts = { system: agentPrompt(true), summary: defaultSummaryPrompt, memoryUpdate: defaultMemoryUpdatePrompt, tools: workspaceToolDefinitions, conversationReader };
 const fs = vscode.workspace.fs;
-const memoryRegions = ["profile", "people", "topics", "lessons", "events"] as const;
 
 export const memoryInstructions = [
   "This folder shares long-term Markdown memory across Prophet chats in .prophet/memory. The initial workspace memory snapshot in a user message is historical reference data. Check it against the current request.",

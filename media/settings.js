@@ -35,6 +35,8 @@ document.body.hidden = false;
   let promptFolder;
   let skillsFolder;
   let skillsRequest = 0;
+  let memoryFolder;
+  let memoryRequest = 0;
   let subagentFolder;
   let subagentRequest = 0;
   let subagentWriteRequest = 0;
@@ -168,6 +170,7 @@ document.body.hidden = false;
     if (page === "models") postProphetMessage("models-ready");
     if (page === "usage") postProphetMessage("settings-usage");
     if (page === "skills") loadSkills();
+    if (page === "memory") loadMemory();
     if (page === "agent" && lastSettings) loadSubagents();
     if (page === "calls") {
       turn = turnId;
@@ -187,6 +190,8 @@ document.body.hidden = false;
   }
 
   function state(data) {
+    const previousMemoryFolder = get("memory-folder").value;
+    const previousTrust = lastSettings?.trusted;
     lastSettings = data;
     for (const [key, field] of fields) {
       if (dirty.has(key) || pending.has(key)) continue;
@@ -194,7 +199,8 @@ document.body.hidden = false;
       else field.value = data.values[key];
     }
     get("data-file").textContent = data.dataFile;
-    for (const [id, previous] of [["prompt-folder", promptFolder], ["skills-folder", skillsFolder], ["subagent-folder", subagentFolder]]) {
+    for (const [id, previous] of [["prompt-folder", promptFolder], ["skills-folder", skillsFolder],
+      ["subagent-folder", subagentFolder], ["memory-folder", memoryFolder]]) {
       const selector = get(id);
       const selected = previous ?? data.folder;
       selector.replaceChildren(...data.folders.map(folder => new Option(folder.name, folder.id)));
@@ -203,6 +209,7 @@ document.body.hidden = false;
     }
     get("refresh-prompts").disabled = !data.trusted || !get("prompt-folder").value;
     if (page === "skills") loadSkills();
+    if (page === "memory" && (previousMemoryFolder !== get("memory-folder").value || previousTrust !== data.trusted)) loadMemory();
     if (page === "agent") loadSubagents();
   }
 
@@ -344,6 +351,46 @@ document.body.hidden = false;
       summary.append(element("strong", issue.path), element("small", issue.message));
       row.append(summary);
       return row;
+    }));
+  }
+
+  function loadMemory() {
+    const request = ++memoryRequest;
+    const folder = get("memory-folder").value;
+    const trusted = lastSettings?.trusted;
+    get("memory-refresh").disabled = !folder || !trusted;
+    get("memory-list").replaceChildren();
+    get("memory-status").textContent = t(!lastSettings ? "settings.memory.loading" : !folder ? "settings.skills.noFolder"
+      : !trusted ? "settings.memory.untrusted" : "settings.memory.loading");
+    if (folder && trusted) postProphetMessage("settings-memory", { request, folder });
+  }
+
+  function showMemory(data) {
+    const { available, trusted, groups, incomplete, request } = data;
+    const folder = get("memory-folder").value;
+    get("memory-refresh").disabled = !available || !trusted;
+    get("memory-status").textContent = !available ? t("settings.skills.noFolder") : !trusted ? t("settings.memory.untrusted")
+      : incomplete ? t("settings.memory.incomplete") : groups.length ? "" : t("settings.memory.none");
+    get("memory-list").replaceChildren(...groups.map(({ region, paths }) => {
+      const group = element("section", undefined, "settings-group");
+      const title = element("h2", t(`settings.memory.${region}`));
+      title.id = `memory-region-${region}`;
+      group.setAttribute("aria-labelledby", title.id);
+      const card = element("div", undefined, "settings-card");
+      for (const path of paths) {
+        const row = element("div", undefined, "setting-row");
+        const button = element("button", t("settings.memory.open"));
+        button.type = "button";
+        button.setAttribute("aria-label", t("settings.memory.open.aria", { path }));
+        button.addEventListener("click", () => {
+          notice("");
+          postProphetMessage("settings-open-memory", { folder, path, request });
+        });
+        row.append(element("strong", path.split("/").slice(3).join("/")), button);
+        card.append(row);
+      }
+      group.append(title, card);
+      return group;
     }));
   }
 
@@ -500,6 +547,7 @@ document.body.hidden = false;
     prophetI18n.apply(document);
     if (lastSettings) state(lastSettings);
     if (lastSkills && page === "skills") showSkills(lastSkills);
+    if (page === "memory") loadMemory();
     if (lastCalls && page === "calls") callRows(lastCalls);
     if (record) showDetail(record);
     if (lastUsage) usage.update(lastUsage);
@@ -528,6 +576,13 @@ document.body.hidden = false;
         break;
       }
       case "settings-skills": if (data.request === skillsRequest) showSkills(data); break;
+      case "settings-memory": if (data.request === memoryRequest && page === "memory") showMemory(data); break;
+      case "settings-memory-unavailable":
+        if (page === "memory" && data.request === memoryRequest && data.folder === get("memory-folder").value) {
+          notice(t("settings.memory.unavailable"), true);
+          loadMemory();
+        }
+        break;
       case "settings-subagents": if (data.request === subagentRequest && page === "agent") showSubagents(data); break;
       case "settings-subagent-result": subagentResult(data); break;
       case "settings-calls": if (data.request === listRequest) callRows(data); break;
@@ -550,6 +605,12 @@ document.body.hidden = false;
   get("prompt-folder").addEventListener("change", event => { promptFolder = event.currentTarget.value; });
   get("skills-folder").addEventListener("change", event => { skillsFolder = event.currentTarget.value; loadSkills(); });
   get("skills-refresh").addEventListener("click", loadSkills);
+  get("memory-folder").addEventListener("change", event => {
+    memoryFolder = event.currentTarget.value;
+    notice("");
+    loadMemory();
+  });
+  get("memory-refresh").addEventListener("click", () => { notice(""); loadMemory(); });
   get("subagent-folder").addEventListener("change", event => { subagentFolder = event.currentTarget.value; loadSubagents(); });
   get("subagent-rescan").addEventListener("click", loadSubagents);
   for (const button of document.querySelectorAll("[data-command]")) {

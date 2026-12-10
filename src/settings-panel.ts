@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import * as vscode from "vscode";
+import { listMemoryFiles, memoryFileUri } from "./agent/memory-tools";
 import { activeFolder } from "./agent/prompt";
 import { defaultMaxModelRequestsPerTurn, isModelRequestLimit } from "./agent/run";
 import { defaultSubagentConcurrency, isSubagentConcurrency } from "./agent/subagent-queue";
@@ -24,7 +25,7 @@ interface ModelOperation {
   readonly controller: AbortController;
 }
 
-type Page = "general" | "agent" | "skills" | "models" | "calls" | "usage";
+type Page = "general" | "agent" | "skills" | "memory" | "models" | "calls" | "usage";
 const settingsCommands = {
   refreshPrompts: "prophet.refreshWorkspacePrompts", revealData: "prophet.openData", backup: "prophet.backup",
 } as const;
@@ -224,6 +225,33 @@ export class SettingsPanel implements vscode.Disposable {
           const command = settingsCommands[action as keyof typeof settingsCommands];
           if (action === "refreshPrompts") await vscode.commands.executeCommand(command, message.folder);
           else await vscode.commands.executeCommand(command);
+        }
+        return;
+      }
+      case "settings-memory":
+      case "settings-open-memory": {
+        const findFolder = () => vscode.workspace.workspaceFolders?.find(item => item.uri.toString() === message.folder);
+        const folder = findFolder();
+        const trusted = vscode.workspace.isTrusted;
+        if (type === "settings-memory") {
+          const files = folder && trusted ? await listMemoryFiles(folder) : { groups: [], incomplete: false };
+          if (panel === this.panel) {
+            const available = Boolean(findFolder());
+            const stillTrusted = vscode.workspace.isTrusted;
+            void panel.webview.postMessage({ type, request: message.request, available, trusted: stillTrusted,
+              ...(available && stillTrusted ? files : { groups: [], incomplete: false }) });
+          }
+        } else {
+          try {
+            if (!folder || !trusted) throw new Error();
+            const uri = await memoryFileUri(folder, message.path);
+            if (panel !== this.panel) return;
+            if (!findFolder() || !vscode.workspace.isTrusted) throw new Error();
+            await vscode.window.showTextDocument(uri, { preview: false });
+          } catch {
+            if (panel === this.panel) void panel.webview.postMessage({ type: "settings-memory-unavailable",
+              folder: message.folder, request: message.request });
+          }
         }
         return;
       }

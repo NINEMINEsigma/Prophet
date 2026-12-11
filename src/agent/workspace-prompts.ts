@@ -179,7 +179,7 @@ async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: v
     const registeredNames = new Set(agents.map(({ name }) => name));
     const files = (await defaultSubagentTemplates()).filter(({ name }) => !registeredNames.has(name));
     await restorePromptFiles(folder, vscode.Uri.joinPath(root, "subagents"), files);
-    await restoreFile(root, ".gitignore", "/memory/");
+    await restoreFile(root, ".gitignore", "/memory/\n/tasks/");
     const memory = vscode.Uri.joinPath(root, "memory");
     await fs.createDirectory(memory);
     await inFolder(folder, memory);

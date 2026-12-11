@@ -58,6 +58,7 @@ const vscode = {
 
 const originalLoad = Module._load;
 let Chat, WorkspacePrompts, workspaceAgentInstructions, commandCatalog, expandCommand, WorkspaceTools, runAgent, modelDraft;
+let discoverWorkspaceSkills, workspaceSkillContext;
 try {
   Module._load = function (name, ...args) {
     return name === "vscode" ? vscode : originalLoad.call(this, name, ...args);
@@ -66,6 +67,7 @@ try {
   ({ WorkspacePrompts, workspaceAgentInstructions } = require("../dist/agent/workspace-prompts"));
   ({ commandCatalog, expandCommand } = require("../dist/slash-commands"));
   ({ WorkspaceTools } = require("../dist/agent/tools"));
+  ({ discoverWorkspaceSkills, workspaceSkillContext } = require("../dist/agent/workspace-skills"));
   ({ runAgent } = require("../dist/agent/run"));
   ({ modelDraft } = require("../dist/models"));
 } finally {
@@ -133,6 +135,43 @@ test("missing, empty, invalid or unsafe instructions are optional; untrusted fil
   const request = await chatFixture().requestPrompts("Read the project", undefined, folder);
   assert.doesNotMatch(request.sessionInput.system, /Do not read in Restricted Mode/);
   assert.deepEqual(reads, []);
+});
+
+test("the skill catalog discovers and loads skills nested under classification directories", async () => {
+  const nested = ".agents/skills/engineering/release/packager/SKILL.md";
+  const flat = ".prophet/skills/reviewer/SKILL.md";
+  for (const path of [".agents", ".agents/skills", ".agents/skills/engineering", ".agents/skills/engineering/release",
+    ".agents/skills/engineering/release/packager", ".agents/skills/empty", ".prophet", ".prophet/skills", ".prophet/skills/reviewer"]) {
+    entries.set(`/project/${path}`, { type: FileType.Directory });
+  }
+  entries.set("/project/.agents/skills/loop", { type: FileType.Directory | FileType.SymbolicLink });
+  file(`/project/${nested}`, "---\nname: package-demo\ndescription: Package the project\n---\nNested packaging instructions.\n");
+  file(`/project/${flat}`, "---\nname: review-demo\ndescription: Review the project\n---\nFlat review instructions.\n");
+
+  const { skills, issues } = await discoverWorkspaceSkills(folder);
+  assert.deepEqual(skills.map(({ path }) => path), [flat, nested]);
+  assert.deepEqual(issues, []);
+  for (const mention of ["$package-demo", "/package-demo"]) {
+    const { instructions } = await workspaceSkillContext(folder, skills, `Use ${mention}`);
+    assert.ok(instructions.includes(nested));
+    assert.match(instructions, /Nested packaging instructions\./);
+    assert.doesNotMatch(instructions, /Flat review instructions/);
+  }
+});
+
+test("a nested Prophet skill takes priority over a same-name Agents skill", async () => {
+  const preferred = ".prophet/skills/team/reviewer/SKILL.md";
+  const duplicate = ".agents/skills/reviewer/SKILL.md";
+  for (const path of [".prophet", ".prophet/skills", ".prophet/skills/team", ".prophet/skills/team/reviewer",
+    ".agents", ".agents/skills", ".agents/skills/reviewer"]) {
+    entries.set(`/project/${path}`, { type: FileType.Directory });
+  }
+  const source = "---\nname: review-demo\ndescription: Review the project\n---\n";
+  file(`/project/${preferred}`, source);
+  file(`/project/${duplicate}`, source);
+  const { skills, issues } = await discoverWorkspaceSkills(folder);
+  assert.deepEqual(skills.map(({ path }) => path), [preferred]);
+  assert.deepEqual(issues, [{ path: duplicate, message: `同名技能优先使用 ${preferred}。` }]);
 });
 
 test("/init is a reserved Agent command that keeps the original question and records its expanded instructions", async () => {

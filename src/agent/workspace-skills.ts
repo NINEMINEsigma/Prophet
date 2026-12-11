@@ -20,34 +20,42 @@ function skillMetadata(source: string, path: string): WorkspaceSkill {
   return { name: name.trim(), description: description.trim(), path };
 }
 
-async function skillsIn(folder: vscode.WorkspaceFolder, root: string): Promise<(WorkspaceSkill | SkillIssue)[]> {
-  const uri = uriFor(folder, root);
+async function scanSkills(folder: vscode.WorkspaceFolder, directory: string, results: (WorkspaceSkill | SkillIssue)[]) {
+  const uri = uriFor(folder, directory);
   let entries: [string, vscode.FileType][];
   try {
     await vscode.workspace.fs.stat(uri);
     await inFolder(folder, uri);
     entries = await vscode.workspace.fs.readDirectory(uri);
   } catch (error) {
-    if (error instanceof vscode.FileSystemError && error.code === "FileNotFound") return [];
-    return [{ path: root, message: error instanceof Error ? error.message : "无法读取技能目录。" }];
-  }
-  const directories = entries.filter(([, type]) => type & vscode.FileType.Directory)
-    .map(([name]) => name).sort();
-  return Promise.all(directories.map(async name => {
-    const path = `${root}/${name}/SKILL.md`;
-    try {
-      return skillMetadata(await readWorkspaceFile(folder, uriFor(folder, path)), path);
-    } catch (error) {
-      return { path, message: error instanceof Error ? error.message : "无法读取技能文件。" };
+    if (!(error instanceof vscode.FileSystemError && error.code === "FileNotFound")) {
+      results.push({ path: directory, message: error instanceof Error ? error.message : "无法读取技能目录。" });
     }
-  }));
+    return;
+  }
+  if (entries.some(([name, type]) => name === "SKILL.md" && !(type & vscode.FileType.Directory))) {
+    const path = `${directory}/SKILL.md`;
+    try {
+      results.push(skillMetadata(await readWorkspaceFile(folder, uriFor(folder, path)), path));
+    } catch (error) {
+      results.push({ path, message: error instanceof Error ? error.message : "无法读取技能文件。" });
+    }
+  }
+  // Do not follow linked directories: they can point back to an ancestor.
+  const directories = entries.filter(([, type]) => type === vscode.FileType.Directory)
+    .map(([name]) => name).sort();
+  for (const name of directories) await scanSkills(folder, `${directory}/${name}`, results);
 }
 
 export async function discoverWorkspaceSkills(folder: vscode.WorkspaceFolder) {
   const skills = new Map<string, WorkspaceSkill>();
   const issues: SkillIssue[] = [];
   if (!vscode.workspace.isTrusted) return { skills: [], issues };
-  const groups = await Promise.all(skillRoots.map(root => skillsIn(folder, root)));
+  const groups = await Promise.all(skillRoots.map(async root => {
+    const results: (WorkspaceSkill | SkillIssue)[] = [];
+    await scanSkills(folder, root, results);
+    return results;
+  }));
   for (const skill of groups.flat()) {
     if ("message" in skill) {
       issues.push(skill);

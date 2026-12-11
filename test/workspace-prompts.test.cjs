@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
 const Module = require("node:module");
+const { once } = require("node:events");
+const { createServer } = require("node:http");
 const { posix } = require("node:path");
 const { test } = require("node:test");
 
@@ -18,13 +20,26 @@ const vscode = {
   FileType,
   FileSystemError,
   TabInputNotebook: class {},
-  window: { tabGroups: { activeTabGroup: {}, all: [] } },
+  window: {
+    tabGroups: { activeTabGroup: {}, all: [] },
+    showWarningMessage(message) { assert.fail(message); },
+  },
   workspace: {
     workspaceFolders: [folder, other],
+    textDocuments: [],
     isTrusted: true,
     getConfiguration: () => ({ get: () => "en" }),
+    createFileSystemWatcher: () => ({ onDidDelete() {}, dispose() {} }),
     fs: {
       isWritableFileSystem: () => writable,
+      async createDirectory({ path }) { if (!entries.has(path)) entries.set(path, { type: FileType.Directory }); },
+      async writeFile({ path }, data) { file(path, data); },
+      async rename(from, to) {
+        assert.equal(entries.has(to.path), false);
+        entries.set(to.path, entries.get(from.path));
+        entries.delete(from.path);
+      },
+      async delete({ path }) { entries.delete(path); },
       async stat({ path }) {
         if (!entries.has(path)) throw new FileSystemError();
         return entries.get(path);
@@ -42,14 +57,17 @@ const vscode = {
 };
 
 const originalLoad = Module._load;
-let Chat, workspaceAgentInstructions, commandCatalog, expandCommand;
+let Chat, WorkspacePrompts, workspaceAgentInstructions, commandCatalog, expandCommand, WorkspaceTools, runAgent, modelDraft;
 try {
   Module._load = function (name, ...args) {
     return name === "vscode" ? vscode : originalLoad.call(this, name, ...args);
   };
   ({ Chat } = require("../dist/chat"));
-  ({ workspaceAgentInstructions } = require("../dist/agent/workspace-prompts"));
+  ({ WorkspacePrompts, workspaceAgentInstructions } = require("../dist/agent/workspace-prompts"));
   ({ commandCatalog, expandCommand } = require("../dist/slash-commands"));
+  ({ WorkspaceTools } = require("../dist/agent/tools"));
+  ({ runAgent } = require("../dist/agent/run"));
+  ({ modelDraft } = require("../dist/models"));
 } finally {
   Module._load = originalLoad;
 }
@@ -141,4 +159,59 @@ test("/init rejects arguments and needs a trusted, writable workspace folder", a
   vscode.workspace.isTrusted = true;
   writable = false;
   await assert.rejects(expandCommand("/init", folder), /read-only/);
+});
+
+test("an existing workspace gains the missing temporary tool prompt and sends its edited description after refresh", async () => {
+  const name = "run_temporary_subagent";
+  const path = `/project/.prophet/tools/${name}.md`;
+  entries.set("/project/.prophet", { type: FileType.Directory });
+  entries.set("/project/.prophet/tools", { type: FileType.Directory });
+  file("/project/.prophet/tools/read_file.md", "Existing workspace description\n");
+  assert.equal(entries.has(path), false);
+  const prompts = new WorkspacePrompts();
+  const sent = [];
+  const server = createServer(async (request, response) => {
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      sent.push(JSON.parse(Buffer.concat(chunks)));
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ choices: [{ message: { content: "Done" }, finish_reason: "stop" }] }));
+    } catch (error) {
+      response.destroy(error);
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const model = modelDraft({ endpoint: `http://127.0.0.1:${server.address().port}`, protocol: "openai-chat",
+      model: "fixture-model", label: "Fixture" });
+    const chat = chatFixture();
+    chat.prompts = prompts;
+    const request = async () => {
+      const { question, sessionInput, inputContext, workspaceDefinitions } = await chat.requestPrompts("Summarize the project", undefined, folder);
+      const signal = new AbortController().signal;
+      const tools = new WorkspaceTools(folder, signal, {}, workspaceDefinitions);
+      await runAgent(model, {}, [], sessionInput.system, { input: question, inputContext, messages: [], activity: [] }, tools,
+        { signal, onActivity() {}, onOmitted() {} });
+      return sent.at(-1).tools.find(tool => tool.function.name === name).function;
+    };
+    const initial = await request();
+    const original = entries.get(path).content.toString();
+    assert.match(original, /Delegate a one-off task/);
+    assert.match(initial.description, /Delegate a one-off task/);
+    const edit = "Use the temporary delegate for one-off summaries.\n\n## Parameter `task`\n\nInclude scope and deliverable.\n";
+    file(path, edit);
+    assert.equal((await request()).description, initial.description);
+    await prompts.refresh(folder);
+    const refreshed = await request();
+    assert.equal(refreshed.description, "Use the temporary delegate for one-off summaries.");
+    assert.equal(refreshed.parameters.properties.task.description, "Include scope and deliverable.");
+    assert.deepEqual(refreshed.parameters.required, ["task"]);
+    assert.equal(refreshed.parameters.additionalProperties, false);
+    assert.equal(entries.get(path).content.toString(), edit);
+  } finally {
+    prompts.dispose();
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  }
 });

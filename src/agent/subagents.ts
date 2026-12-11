@@ -67,7 +67,11 @@ export function subagentModelKey(folder: string, name: string) {
   return `prophet.subagentModel:${JSON.stringify([folder, name])}`;
 }
 
-export function subagentModel(agent: Subagent, parent: Model, models: readonly Model[], preference?: SubagentModelPreference) {
+export function temporarySubagentModelKey(folder: string) {
+  return `prophet.temporarySubagentModel:${folder}`;
+}
+
+export function subagentModel(agent: Pick<Subagent, "name" | "model">, parent: Model, models: readonly Model[], preference?: SubagentModelPreference) {
   if (preference === null) return parent;
   if (preference !== undefined) {
     const selected = models.find(model => model.id === preference);

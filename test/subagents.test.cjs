@@ -50,12 +50,12 @@ const vscode = {
 };
 
 const originalLoad = Module._load;
-let loadSubagents, subagentModel, WorkspacePrompts;
+let loadSubagents, subagentModel, subagentModelKey, temporarySubagentModelKey, WorkspacePrompts;
 try {
   Module._load = function (name, ...args) {
     return name === "vscode" ? vscode : originalLoad.call(this, name, ...args);
   };
-  ({ loadSubagents, subagentModel } = require("../dist/agent/subagents"));
+  ({ loadSubagents, subagentModel, subagentModelKey, temporarySubagentModelKey } = require("../dist/agent/subagents"));
   ({ WorkspacePrompts } = require("../dist/agent/workspace-prompts"));
 } finally {
   Module._load = originalLoad;
@@ -121,6 +121,18 @@ test("a role model override takes priority over frontmatter, including explicit 
   assert.equal(subagentModel(role, parent, [yaml, override], "fast"), override);
   assert.equal(subagentModel(role, parent, [yaml, override], null), parent);
   assert.throws(() => subagentModel(role, parent, [yaml], "removed"), /was not found/);
+});
+
+test("the temporary subagent follows the parent by default and uses a saved model ID when set", () => {
+  const parent = { id: "chat", label: "Chat" };
+  const override = { id: "fast", label: "Fast" };
+  const temporary = { name: "Temporary subagent" };
+  assert.equal(subagentModel(temporary, parent, [override]), parent);
+  assert.equal(subagentModel(temporary, parent, [override], null), parent);
+  assert.equal(subagentModel(temporary, parent, [override], "fast"), override);
+  assert.throws(() => subagentModel(temporary, parent, [], "fast"), /was not found/);
+  assert.notEqual(temporarySubagentModelKey("file:///one"), temporarySubagentModelKey("file:///two"));
+  assert.notEqual(temporarySubagentModelKey("file:///one"), subagentModelKey("file:///one", temporary.name));
 });
 
 test("initializing an existing workspace does not duplicate a default role already registered under another filename", async context => {

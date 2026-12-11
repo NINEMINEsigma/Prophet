@@ -90,7 +90,7 @@
   function requestContext(delay = 0) {
     clearTimeout(contextTimer);
     const request = ++contextRequest;
-    if (!state?.selected || state.busy) return;
+    if (!state?.selected || state.busy || state.riper) return;
     contextTimer = setTimeout(() => send("context", { request, question: question.value }), delay);
   }
 
@@ -141,12 +141,14 @@
         segment.style.width = `${100 * count / Math.max(usage.window ?? 0, total, 1)}%`;
       });
       noteText = usage.overBudget ? t("chat.context.note.overBudget")
-        : usage.omittedTurns ? t("chat.context.note.omitted", { count: usage.omittedTurns,
-          action: t(state.overflow === "summary" ? "chat.context.action.summarized" : "chat.context.action.excluded") })
+        : usage.omittedTurns ? scope ? t("chat.trace.contextOmitted", { count: usage.omittedTurns })
+          : t("chat.context.note.omitted", { count: usage.omittedTurns,
+            action: t(state.overflow === "summary" ? "chat.context.action.summarized" : "chat.context.action.excluded") })
           : usage.window === undefined ? t("chat.context.note.noWindow") : "";
     } else {
       noteText = t(reason === "no-model-request" ? "chat.context.note.noModelRequest"
-        : pending && reason !== "unavailable" ? "chat.context.note.estimating" : "chat.context.note.unavailable");
+        : reason === "not-recorded" ? "chat.context.note.notRecorded"
+          : pending && reason !== "unavailable" ? "chat.context.note.estimating" : "chat.context.note.unavailable");
     }
     if (note.textContent !== noteText) note.textContent = noteText;
     note.hidden = !noteText;
@@ -739,7 +741,8 @@
     load_skill: "chat.tool.load_skill", workspace_symbols: "chat.tool.workspace_symbols", diagnostics: "chat.tool.diagnostics",
     replace_text: "chat.tool.replace_text", create_file: "chat.tool.create_file", run_terminal: "chat.tool.run_terminal",
     ask_user: "chat.tool.ask_user", update_plan: "chat.tool.update_plan", run_subagent: "chat.tool.run_subagent",
-    wait_subagent: "chat.tool.wait_subagent", read_conversation: "chat.tool.read_conversation",
+    run_temporary_subagent: "chat.tool.run_temporary_subagent", wait_subagent: "chat.tool.wait_subagent",
+    read_conversation: "chat.tool.read_conversation",
   };
   const toolLabel = name => Object.hasOwn(toolNames, name) ? t(toolNames[name]) : name;
 
@@ -943,7 +946,24 @@
     if (node !== next) parent.insertBefore(node, next);
   }
 
+  const belongsInChat = part => part.kind === "tool" || ((part.kind === "text" || part.kind === "reasoning") && part.subagent === undefined);
+
+  function chatTimeline(timeline) {
+    if (timeline.every(belongsInChat)) return timeline;
+    const visible = [];
+    for (const part of timeline) {
+      if (!belongsInChat(part)) continue;
+      const previous = visible.at(-1);
+      // Background output can split one Markdown message into several trace steps.
+      if (part.kind !== "tool" && previous?.kind === part.kind) {
+        visible[visible.length - 1] = { ...previous, text: previous.text + part.text };
+      } else visible.push(part);
+    }
+    return visible;
+  }
+
   function renderTimeline(list, timeline, activity, running, status) {
+    timeline = chatTimeline(timeline);
     const fold = foldableToolChain(timeline, running, status);
     if (fold && !list.chain) {
       const node = element("details", "tool-chain");
@@ -1266,12 +1286,10 @@
     get("yolo-status").hidden = !state.autoApprove;
     if (question.disabled || changed || state.accepted || typeof state.draft === "string") closeSkillSuggestions();
     else renderSkillTokens();
-    if (changed || !state.selected) showContext(false);
-    contextToggle.hidden = !state.selected;
+    if (changed || (!state.selected && !state.riper)) showContext(false);
+    contextToggle.hidden = !state.selected && !state.riper;
     if (changed || modelChanged || contextChanged || usage) {
-      // Never reuse a live snapshot after its run or phase has ended.
-      const stale = scope?.timing === "live" && (!state.busy || (state.riper && scope.phase !== state.riper.phase));
-      renderContext(stale ? undefined : usage, { scope: stale ? undefined : scope, pending: true });
+      renderContext(usage, { scope, pending: true, reason: state.riper && !usage ? "not-recorded" : undefined });
     }
     requestContext();
     updateSendButton();
@@ -1340,7 +1358,7 @@
       if (data.activity) live.activity = data.activity;
       live.statusLabel.textContent = data.type === "activity"
         ? t(live.activity.some(tool => tool.status === "running") ? "chat.status.tools" : "chat.status.waiting")
-        : t(data.timeline.at(-1)?.kind === "reasoning" ? "chat.status.reasoning" : "chat.status.streaming");
+        : t(data.timeline.findLast(belongsInChat)?.kind === "reasoning" ? "chat.status.reasoning" : "chat.status.streaming");
       renderTimeline(live.list, data.timeline, live.activity, true);
       scroll();
     }

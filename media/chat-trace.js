@@ -3,6 +3,7 @@
 
   window.createProphetChatTrace = (get, t, send) => {
     const panel = get("trace-scroller");
+    const graph = get("trace-graph");
     const list = get("trace-steps");
     const stats = get("trace-stats");
     const status = get("trace-status");
@@ -17,10 +18,22 @@
     let selected;
     let rendered;
     let frame;
+    let graphShare = 50;
+    let drag;
+    const splitMin = 20;
+    const splitMax = 80;
 
     const detail = element("section", "trace-detail");
     detail.id = "trace-detail";
-    detail.hidden = true;
+    const splitter = element("div", "trace-splitter");
+    splitter.tabIndex = 0;
+    splitter.setAttribute("role", "separator");
+    splitter.setAttribute("aria-orientation", "horizontal");
+    splitter.setAttribute("aria-label", t("chat.trace.resize"));
+    splitter.setAttribute("aria-controls", "trace-graph");
+    splitter.setAttribute("aria-valuemin", String(splitMin));
+    splitter.setAttribute("aria-valuemax", String(splitMax));
+    splitter.setAttribute("aria-valuenow", String(graphShare));
     const heading = element("h3", "trace-detail-title", t("chat.trace.detail"));
     heading.id = "trace-detail-heading";
     heading.tabIndex = -1;
@@ -34,8 +47,10 @@
     for (const control of [previous, next, close]) control.title = control.getAttribute("aria-label");
     navigation.append(previous, next, close);
     header.append(heading, navigation);
+    detail.hidden = splitter.hidden = true;
+    detailBody.tabIndex = 0;
     detail.append(header, detailBody);
-    list.after(detail);
+    panel.append(splitter, detail);
     list.setAttribute("aria-label", t("chat.trace.steps"));
     const counts = {};
     for (const kind of ["steps", "requests", "tools"]) {
@@ -70,7 +85,7 @@
     // Anchor to a row, not to the total height: older records may arrive out of
     // order, while unrelated output is also growing below the viewport.
     function readerAnchor() {
-      const bounds = panel.getBoundingClientRect();
+      const bounds = graph.getBoundingClientRect();
       const nodes = list.children;
       let low = 0;
       let high = nodes.length;
@@ -88,6 +103,7 @@
       frame = undefined;
       if (panel.hidden || !state) return;
       const anchor = readerAnchor();
+      let graphChanged = Boolean(retiredKeys.size);
       for (const key of retiredKeys) removeRow(key);
       retiredKeys.clear();
       let loading = false;
@@ -114,11 +130,13 @@
         if (entry.redraw && entry.record) {
           reconcile(entry, before);
           entry.redraw = false;
+          graphChanged = true;
         }
         if (entry.items.length) before = rows.get(entry.items[0].key).node;
         requests += entry.requests;
         tools += entry.tools;
       }
+      if (graphChanged) drawGraph();
       for (const [kind, count] of Object.entries({ steps: rows.size, requests, tools })) {
         setText(counts[kind], numbers.format(count));
       }
@@ -133,7 +151,7 @@
       renderDetail();
       if (anchor?.node.parentElement === list) {
         const delta = anchor.node.getBoundingClientRect().top - anchor.top;
-        if (delta) panel.scrollTop += delta;
+        if (delta) graph.scrollTop += delta;
       }
     }
 
@@ -173,6 +191,7 @@
       previous.disabled = !row.node.previousElementSibling;
       next.disabled = !row.node.nextElementSibling;
       const { description, sections, call } = row.item;
+      setText(heading, row.item.title);
       if (call?.detailed && call.hasPayload !== false && !row.payload && !pendingCalls.has(call.id)) {
         pendingCalls.set(call.id, row);
         send("trace-call", { id: call.id });
@@ -199,21 +218,40 @@
       }
     }
 
+    function resizeGraph(value) {
+      graphShare = Math.max(splitMin, Math.min(splitMax, Math.round(value)));
+      panel.style.setProperty("--trace-graph-share", `${graphShare}fr`);
+      panel.style.setProperty("--trace-detail-share", `${100 - graphShare}fr`);
+      splitter.setAttribute("aria-valuenow", String(graphShare));
+    }
+
+    function finishDrag() {
+      if (!drag) return;
+      const { id } = drag;
+      drag = undefined;
+      splitter.removeAttribute("data-dragging");
+      if (splitter.hasPointerCapture(id)) splitter.releasePointerCapture(id);
+    }
+
     function selectStep(row) {
+      const opening = row && !selected;
       if (selected) {
         selected.button.setAttribute("aria-expanded", "false");
         selected.button.removeAttribute("aria-controls");
       }
       selected = row;
-      detail.hidden = !row;
+      if (!row) finishDrag();
+      splitter.hidden = detail.hidden = !row;
+      panel.toggleAttribute("data-detail-open", Boolean(row));
+      detailBody.scrollTop = 0;
       rendered = undefined;
       if (row) {
         row.button.setAttribute("aria-expanded", "true");
         row.button.setAttribute("aria-controls", detail.id);
-        row.node.append(detail);
+        if (opening) row.button.scrollIntoView({ block: "nearest", inline: "nearest" });
         renderDetail();
       } else {
-        list.after(detail);
+        setText(heading, t("chat.trace.detail"));
         detailBody.replaceChildren();
       }
     }
@@ -228,7 +266,8 @@
       const row = rows.get(node?.firstElementChild.dataset.key);
       if (!row) return;
       selectStep(row);
-      heading.focus();
+      row.button.scrollIntoView({ block: "nearest", inline: "nearest" });
+      heading.focus({ preventScroll: true });
     }
 
     function createRow(key) {
@@ -236,19 +275,91 @@
       const rowButton = button("trace-row", "", "");
       rowButton.dataset.key = key;
       const content = element("span", "trace-row-content");
-      const caption = element("span", "trace-row-caption");
+      const subject = element("span", "trace-row-subject");
       const category = element("span", "trace-row-category");
       const title = element("span", "trace-title");
       const meta = element("span", "trace-meta");
       const flag = element("span", "trace-row-flag");
-      const glyph = element("span", "trace-row-glyph");
-      glyph.setAttribute("aria-hidden", "true");
-      caption.append(category, title, flag);
-      content.append(caption, meta);
-      rowButton.append(glyph, content);
+      const lanes = vector("svg", { class: "trace-lanes", "aria-hidden": "true", height: 26 });
+      subject.append(title, flag, meta);
+      content.append(category, subject);
+      rowButton.append(content);
       rowButton.setAttribute("aria-expanded", "false");
-      node.append(rowButton);
-      return { node, button: rowButton, category, title, meta, flag };
+      node.append(rowButton, lanes);
+      return { node, button: rowButton, category, title, meta, flag, lanes };
+    }
+
+    function vector(tag, attributes) {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, String(value));
+      return node;
+    }
+
+    function drawGraph() {
+      const steps = [];
+      let gap = false;
+      for (const { id } of state.turns) {
+        const entry = entries.get(id);
+        if (!entry.items.length) { gap = true; continue; }
+        entry.items.forEach((item, index) => steps.push({ item, reset: index === 0 && gap, paths: new Map() }));
+        gap = Boolean(entry.record.riperIsolated);
+      }
+      const spans = new Map();
+      steps.forEach(({ item }, index) => {
+        if (item.line && !spans.has(item.line)) spans.set(item.line, { end: index });
+        if (item.line) spans.get(item.line).end = index;
+        for (const line of item.joins ?? []) if (spans.has(line)) spans.get(line).end = index;
+      });
+      const occupancy = [-1];
+      const last = new Map();
+      const x = lane => 9 + lane * 14;
+      const add = (index, d, lane, partial) => {
+        const paths = steps[index].paths;
+        const key = `${d}|${lane}`;
+        if (!paths.has(key) || !partial) paths.set(key, { d, lane, partial });
+      };
+      const link = (from, to, partial = false) => {
+        const a = steps[from].lane;
+        const b = steps[to].lane;
+        add(from, `M${x(a)} 13V26`, a, partial);
+        for (let i = from + 1; i < to; i++) add(i, `M${x(a)} 0V26`, a, partial);
+        const d = a === b ? `M${x(b)} 0V13` : `M${x(a)} 0C${x(a)} 8 ${x(b)} 5 ${x(b)} 13`;
+        add(to, d, b || a, partial);
+      };
+      steps.forEach((step, index) => {
+        const { item, reset } = step;
+        if (reset || item.resetLine) last.delete(item.line);
+        const span = spans.get(item.line);
+        if (span && span.lane === undefined) {
+          const free = occupancy.findIndex((end, lane) => lane > 0 && end < index);
+          span.lane = free < 0 ? occupancy.length : free;
+          occupancy[span.lane] = span.end;
+        }
+        step.lane = span?.lane ?? 0;
+        if (item.unplaced) return;
+        const prior = last.get(item.line) ?? (item.parentLine === undefined ? undefined : last.get(item.parentLine));
+        if (prior !== undefined) link(prior, index, item.partial || steps[prior].item.partial);
+        for (const line of item.joins ?? []) {
+          const source = last.get(line);
+          if (source !== undefined) link(source, index);
+        }
+        last.set(item.line, index);
+      });
+      const width = occupancy.length * 14 + 4;
+      for (const { item, lane, paths } of steps) {
+        const row = rows.get(item.key);
+        const geometry = JSON.stringify([width, lane, ...paths.values()]);
+        row.node.setAttribute("data-lane", String(lane));
+        if (row.geometry === geometry) continue;
+        row.geometry = geometry;
+        row.node.style.setProperty("--trace-graph-width", `${width}px`);
+        row.lanes.setAttribute("width", String(width));
+        row.lanes.setAttribute("viewBox", `0 0 ${width} 26`);
+        const color = lane => lane ? (lane - 1) % 5 + 1 : 0;
+        row.lanes.replaceChildren(...Array.from(paths.values(), ({ d, lane, partial }) =>
+          vector("path", { d, class: `trace-edge trace-lane-${color(lane)}${partial ? " trace-edge-partial" : ""}` })),
+          vector("circle", { cx: x(lane), cy: 13, r: 4, class: `trace-dot trace-lane-${color(lane)}` }));
+      }
     }
 
     function removeRow(key) {
@@ -264,10 +375,12 @@
       row.item = item;
       const flag = item.flags?.join(" · ") ?? "";
       if (prior && prior.kind === item.kind && prior.title === item.title && prior.meta === item.meta
-        && prior.branch === item.branch && prior.status === item.status && prior.unplaced === item.unplaced && row.flag.textContent === flag) return;
+        && prior.branch === item.branch && prior.breakBefore === item.breakBefore
+        && prior.status === item.status && prior.unplaced === item.unplaced && row.flag.textContent === flag) return;
       const category = ["text", "reasoning", "notice"].includes(item.kind) ? "output" : item.kind;
       row.node.toggleAttribute("data-memory-branch", Boolean(item.branch));
       row.node.toggleAttribute("data-branch-start", item.branch === "start");
+      row.node.toggleAttribute("data-context-boundary", Boolean(item.breakBefore));
       setText(row.category, t(`chat.trace.category.${category}`));
       setText(row.title, item.title);
       setText(row.meta, item.meta ?? "");
@@ -284,15 +397,26 @@
     }
 
     function reconcile(entry, before) {
+      function assignLines(events, review) {
+        const base = review ? JSON.stringify([entry.id, review.id]) : "";
+        const line = run => JSON.stringify([entry.id, review?.id ?? null, run]);
+        events.forEach((item, index) => {
+          item.key = JSON.stringify(review ? [entry.id, review.id, item.key] : [entry.id, item.key]);
+          item.line = item.unplaced ? line("unplaced") : item.run === undefined ? base : line(item.run);
+          item.parentLine = item.run !== undefined ? base : review && index === 0 ? "" : undefined;
+          if (item.joinRuns) item.joins = item.joinRuns.map(line);
+        });
+      }
       const items = recordItems(entry);
-      for (const item of items) item.key = JSON.stringify([entry.id, item.key]);
+      assignLines(items);
       for (const branch of entry.record.memoryBranches ?? []) {
         const status = branch.status === "running" && branch.id !== state.activeTurn ? "interrupted" : branch.status;
         const child = { record: branch.record, model: branch.modelLabel, status };
         const events = branch.record ? recordItems(child, branch) : archivedItems(child, branch);
+        assignLines(events, branch);
         events.forEach((item, index) => {
-          item.key = JSON.stringify([entry.id, branch.id, item.key]);
           item.branch = index === 0 ? "start" : "continued";
+          item.partial = !branch.record;
           items.push(item);
         });
       }
@@ -315,12 +439,25 @@
       }
     }
 
-    function requestItem(request, call, running, reusedInput = false) {
+    function subagentName(owner) {
+      return owner?.kind === "temporary" ? t("chat.trace.subagent.temporary") : owner?.name;
+    }
+
+    function subagentRunId(owner, index) {
+      return owner.taskId ?? `#${index + 1}`;
+    }
+
+    function subagentLabel(owner, index) {
+      return owner && `${subagentName(owner)} · ${subagentRunId(owner, index)}`;
+    }
+
+    function requestItem(request, call, running, reusedInput = false, owner) {
       const round = request?.round ?? call.round;
       const label = t(request?.purpose === "summary" ? "chat.trace.summaryRequest" : "chat.trace.request", { round });
       const status = call?.status ?? (running ? "running" : "interrupted");
       const statusLabel = t(call ? `settings.calls.status.${status}` : `chat.trace.status.${status}`);
-      const meta = [request?.subagent, call?.modelLabel, statusLabel,
+      const meta = [subagentLabel(owner, request?.subagentIndex) ?? request?.subagent,
+        call?.modelLabel ?? owner?.modelLabel ?? request?.subagentModelLabel, statusLabel,
         call && t("chat.trace.duration", { ms: numbers.format(call.duration) })].filter(Boolean).join(" · ");
       const descriptions = [];
       const flags = [];
@@ -429,31 +566,72 @@
       if (record.inputContext === undefined && record.input !== undefined && record.input !== record.question) {
         items.push(inputItem("legacy-input", "context", t("chat.trace.source.legacy"), record.input, t("chat.trace.legacyInput")));
       }
+      const executionStart = record.requests.some(request => request.riperStart && request.riperPhase === "execute");
+      if (record.riperIsolated || executionStart) {
+        items[0].breakBefore = items[0].resetLine = true;
+        items[0].flags = [...items[0].flags ?? [], t("chat.trace.riperTurn")];
+      }
       let cursor = 0;
+      let hasPhase = false;
       for (let index = 0; index <= timeline.length; index++) {
         while (cursor < record.requests.length && record.requests[cursor].at <= index) {
           const request = record.requests[cursor++];
           const prefix = `call-${request.round}`;
+          const firstInput = items.length;
+          const owner = record.subagents?.[request.subagentIndex];
+          const source = subagentLabel(owner, request.subagentIndex) ?? request.subagent;
           if (request.inputSystem) {
             const title = t(request.purpose === "summary" ? "chat.trace.source.summarySystem" : "chat.trace.source.system");
-            items.push(inputItem(`${prefix}-system`, "system", title, request.inputSystem, request.subagent));
+            items.push(inputItem(`${prefix}-system`, "system", title, request.inputSystem, source));
           }
           if (request.inputUser !== undefined) {
-            items.push(inputItem(`${prefix}-user`, "user", t("chat.trace.source.subagentTask"), request.inputUser, request.subagent));
+            items.push(inputItem(`${prefix}-user`, "context", t("chat.trace.source.subagentTask"), request.inputUser, source));
           }
-          addContexts(items, prefix, request.injected, request.subagent);
+          addContexts(items, prefix, request.injected, source);
           items.push(requestItem(request, calls.get(request.round), running,
-            record.reusedInput && request.purpose === "reply" && !request.subagent));
+            record.reusedInput && request.purpose === "reply" && !request.subagent, owner));
+          for (let i = firstInput; i < items.length; i++) items[i].run = request.subagentIndex;
+          if (request.riperStart && request.riperPhase) {
+            const first = items[firstInput];
+            if (request.subagentIndex === undefined && request.riperPhase !== "execute") first.resetLine = true;
+            first.breakBefore = hasPhase;
+            hasPhase = true;
+            first.flags = [...first.flags ?? [], t("chat.trace.riperPhase", {
+              phase: t(`chat.riper.phase.${request.riperPhase}`),
+              mode: t(request.riperPhase === "execute" ? "chat.context.main" : "chat.context.isolated"),
+            })];
+          }
           calls.delete(request.round);
         }
         const part = timeline[index];
         if (!part) continue;
+        if (part.kind === "subagent-join") {
+          const owners = part.indices.flatMap(run => record.subagents?.[run] ? [subagentLabel(record.subagents[run], run)] : []);
+          if (owners.length) items.push({ key: `join-${index}`, kind: "subagent", joinRuns: part.indices,
+            title: t("chat.trace.subagent.join"), meta: owners.join(" · "), sections: [[undefined, owners.join("\n")]] });
+          continue;
+        }
+        if (part.kind === "subagent") {
+          const owner = record.subagents?.[part.index];
+          if (!owner) continue;
+          const status = !running && ["queued", "running"].includes(owner.status) ? "interrupted" : owner.status;
+          items.push({ key: `subagent-${part.index}`, kind: "subagent", run: part.index, title: subagentLabel(owner, part.index), status,
+            meta: [owner.modelLabel, t(`chat.trace.status.${status}`), preview(owner.task)].filter(Boolean).join(" · "),
+            sections: [
+              [t("chat.trace.source.subagentTask"), owner.task],
+              [t("settings.calls.field.error"), owner.error],
+            ] });
+          continue;
+        }
+        const owner = record.subagents?.[part.subagent];
+        if (part.subagent !== undefined && !owner) continue; // Live IPC can arrive before the matching record.
+        const source = subagentLabel(owner, part.subagent);
         if (part.kind === "tool") {
           const tool = activity[part.index];
           if (!tool) continue;
           const status = tool.status !== "running" || running ? tool.status : "interrupted";
-          items.push({ key: `tool-${part.index}`, kind: "tool", execution: true, title: tool.name, status,
-            meta: [t(`chat.tool.status.${status}`), preview(tool.title)].filter(Boolean).join(" · "),
+          items.push({ key: `tool-${part.index}`, kind: "tool", run: part.subagent, execution: true, title: tool.name, status,
+            meta: [source, t(`chat.tool.status.${status}`), preview(tool.title)].filter(Boolean).join(" · "),
             sections: [
               [t("chat.tool.request"), tool.request?.arguments, false, false, true],
               [t("chat.tool.output"), tool.output],
@@ -461,7 +639,8 @@
         } else {
           const title = t(part.kind === "reasoning" ? "chat.reasoning" : "chat.trace.assistant");
           const unplaced = !recordedTimeline && activity.length > 0;
-          items.push({ key: `part-${index}`, kind: part.kind, title, meta: preview(part.text),
+          items.push({ key: `part-${index}`, kind: part.kind, run: part.subagent, title: part.kind === "text" ? subagentName(owner) ?? title : title,
+            meta: [part.kind === "reasoning" ? source : owner && subagentRunId(owner, part.subagent), preview(part.text)].filter(Boolean).join(" · "),
             unplaced, flags: unplaced ? [t("chat.trace.flag.unplaced")] : undefined, sections: [[undefined, part.text]] });
         }
       }
@@ -480,6 +659,7 @@
     }
 
     function changeView(visible) {
+      if (!visible) finishDrag();
       get("scroller").hidden = visible;
       panel.hidden = !visible;
       get("trace-settings").hidden = !visible;
@@ -496,7 +676,8 @@
         pendingCalls.clear();
         rows.clear();
         list.replaceChildren();
-        panel.scrollTop = 0;
+        graph.scrollTop = 0;
+        graph.scrollLeft = 0;
       }
       const departed = state?.conversation === incoming.conversation && state.activeTurn !== incoming.activeTurn
         ? state.activeTurn : undefined;
@@ -580,10 +761,7 @@
       const row = rows.get(control?.dataset.key);
       if (!row) return;
       if (row === selected) closeDetail();
-      else {
-        selectStep(row);
-        heading.scrollIntoView({ block: "nearest" });
-      }
+      else selectStep(row);
     });
     list.addEventListener("keydown", event => {
       if (!event.target.matches(".trace-row")) return;
@@ -597,6 +775,31 @@
     previous.addEventListener("click", () => navigateDetail(selected?.node.previousElementSibling));
     next.addEventListener("click", () => navigateDetail(selected?.node.nextElementSibling));
     close.addEventListener("click", closeDetail);
+    splitter.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || drag || !selected) return;
+      drag = { id: event.pointerId, offset: event.clientY - splitter.getBoundingClientRect().top };
+      splitter.focus({ preventScroll: true });
+      splitter.setPointerCapture(event.pointerId);
+      splitter.setAttribute("data-dragging", "");
+      event.preventDefault();
+    });
+    splitter.addEventListener("pointermove", event => {
+      if (event.pointerId !== drag?.id) return;
+      const bounds = panel.getBoundingClientRect();
+      const available = bounds.height - splitter.getBoundingClientRect().height;
+      if (available > 0) resizeGraph((event.clientY - bounds.top - drag.offset) * 100 / available);
+    });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      splitter.addEventListener(type, event => { if (event.pointerId === drag?.id) finishDrag(); });
+    }
+    splitter.addEventListener("keydown", event => {
+      const values = { ArrowUp: graphShare - 5, ArrowDown: graphShare + 5, Home: splitMin, End: splitMax };
+      if (event.key !== "Escape" && !Object.hasOwn(values, event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "Escape") closeDetail();
+      else resizeGraph(values[event.key]);
+    });
     detail.addEventListener("keydown", event => {
       if (event.key === "Escape") {
         event.stopPropagation();

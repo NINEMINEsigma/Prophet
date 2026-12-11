@@ -20,7 +20,19 @@ type ToolEdit = { startLine: number; before: string[]; after: string[] };
 
 export type ToolExecution = { text: string; output?: string; error?: true; interrupted?: true; edit?: ToolEdit };
 
-export type ReplyPart = { kind: "text" | "reasoning"; text: string } | { kind: "tool"; index: number };
+export type ReplyPart = { kind: "text" | "reasoning"; text: string; subagent?: number }
+  | { kind: "tool"; index: number; subagent?: number } | { kind: "subagent"; index: number }
+  | { kind: "subagent-join"; indices: number[] };
+
+export type SubagentActivity = {
+  name: string;
+  kind: "registered" | "temporary" | "riper";
+  taskId?: string;
+  task?: string;
+  modelLabel?: string;
+  status: "queued" | "running" | "complete" | "failed" | "interrupted";
+  error?: string;
+};
 
 export type AgentRequest = {
   round: number;
@@ -32,12 +44,14 @@ export type AgentRequest = {
   summary?: "generated" | "cached";
   inputSystem?: string;
   inputUser?: string;
+  subagentModelLabel?: string;
   injected?: readonly ContextMessage[];
 };
 
 export type AgentTrace = {
   timeline?: ReplyPart[];
-  requests?: (AgentRequest & { at: number; subagent?: string })[];
+  requests?: (AgentRequest & { at: number; subagent?: string; subagentIndex?: number; riperPhase?: import("./riper-phase").RiperPhase; riperStart?: true })[];
+  subagents?: SubagentActivity[];
   input: string;
   inputSystem?: string;
   inputContext?: readonly ContextMessage[];

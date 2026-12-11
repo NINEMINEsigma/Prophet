@@ -6,7 +6,7 @@ import { listMemoryFiles, memoryFileUri } from "./agent/memory-tools";
 import { activeFolder } from "./agent/prompt";
 import { defaultMaxModelRequestsPerTurn, isModelRequestLimit } from "./agent/run";
 import { defaultSubagentConcurrency, isSubagentConcurrency } from "./agent/subagent-queue";
-import { loadSubagents, subagentModelKey, type SubagentModelPreference } from "./agent/subagents";
+import { loadSubagents, subagentModelKey, temporarySubagentModelKey, type SubagentModelPreference } from "./agent/subagents";
 import { uriFor } from "./agent/tools";
 import type { WorkspacePrompts } from "./agent/workspace-prompts";
 import { discoverWorkspaceSkills } from "./agent/workspace-skills";
@@ -278,13 +278,16 @@ export class SettingsPanel implements vscode.Disposable {
         const folder = vscode.workspace.workspaceFolders?.find(item => item.uri.toString() === message.folder);
         const trusted = vscode.workspace.isTrusted;
         const folderId = folder?.uri.toString();
-        if (trusted && folder) await this.prompts.get(folder);
-        const { agents, issues } = trusted && folder ? await loadSubagents(folder) : { agents: [], issues: [] };
+        const temporary = type === "settings-subagent-write" && message.temporary === true;
+        if (trusted && folder && !temporary) await this.prompts.get(folder);
+        const { agents, issues } = trusted && folder && !temporary ? await loadSubagents(folder) : { agents: [], issues: [] };
         if (panel !== this.panel) return;
         const models = this.models.list();
         if (type === "settings-subagents") {
           void panel.webview.postMessage({ type, request: message.request, trusted, folder: folderId, issues,
             models: models.map(({ id, label }) => ({ id, label })),
+            temporaryPreference: trusted && folderId
+              ? this.workspaceState.get<SubagentModelPreference>(temporarySubagentModelKey(folderId)) : undefined,
             agents: agents.map(({ name, description, model }) => ({ name, description, model,
               preference: this.workspaceState.get<SubagentModelPreference>(subagentModelKey(folderId!, name)),
             })),
@@ -295,12 +298,16 @@ export class SettingsPanel implements vscode.Disposable {
         const preference = message.preference;
         let error: string | undefined;
         try {
-          if (!folderId || !role || !vscode.workspace.isTrusted) throw new Error(t("settings.subagents.unavailable"));
+          const key = folderId && (temporary ? temporarySubagentModelKey(folderId) : role && subagentModelKey(folderId, role.name));
+          if (!key || !vscode.workspace.isTrusted ||
+              !vscode.workspace.workspaceFolders?.some(item => item.uri.toString() === folderId)) {
+            throw new Error(t("settings.subagents.unavailable"));
+          }
           if (preference !== null && preference !== undefined &&
               (typeof preference !== "string" || !models.some(model => model.id === preference))) {
             throw new Error(t("settings.subagents.invalidModel"));
           }
-          await this.workspaceState.update(subagentModelKey(folderId, role.name), preference);
+          await this.workspaceState.update(key, preference);
         } catch (cause) {
           error = cause instanceof Error ? cause.message : t("settings.error.save");
         }

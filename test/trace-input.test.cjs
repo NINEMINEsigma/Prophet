@@ -83,6 +83,31 @@ test("RIPER preparation stays visible in the trace but is not replayed in the ma
   }
 });
 
+test("RIPER usage comes from the latest recorded phase reply, not a workflow wait or unrelated request", () => {
+  const store = new Store(":memory:");
+  try {
+    const research = { system: 10, tools: 20, conversation: 30, task: 15 };
+    const review = { ...research, conversation: 70 };
+    const reply = (round, fields) => ({ round, at: 0, purpose: "reply", ...fields });
+    const run = (input, requests, riperIsolated) => save(store, input, undefined, [], {
+      trace: { input, requests, riperIsolated, inputContext: [], messages: [], activity: [] },
+    });
+    const legacy = run("/riper Task", [reply(1, { subagent: "RIPER · RESEARCH", context: research })], true);
+    assert.equal(store.turnTrace("conversation", legacy.id).requests[0].riperStart, true);
+    assert.deepEqual(store.lastRiperContext("conversation"), { phase: "research", usage: research });
+    run("/plan", [reply(1, { riperPhase: "plan", riperStart: true, context: research }),
+      reply(2, { riperPhase: "plan-review", riperStart: true, context: review })], true);
+    run("No phase request", [], true);
+    run("Unrelated subagent", [reply(1, { subagent: "RIPER · RESEARCH", context: research })]);
+    assert.deepEqual(store.lastRiperContext("conversation"), { phase: "plan-review", usage: review });
+    run("/execute", [reply(1, { riperPhase: "execute", purpose: "summary", context: review }),
+      reply(2, { riperPhase: "execute", context: research })]);
+    assert.deepEqual(store.lastRiperContext("conversation"), { phase: "execute", usage: research });
+  } finally {
+    store.close();
+  }
+});
+
 test("the trace flags changed and removed inputs without hiding reintroduced catalogs", () => {
   const store = new Store(":memory:");
   try {

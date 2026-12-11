@@ -124,6 +124,20 @@ test("an interrupted turn keeps partial output after the last tool visible", () 
   assert.equal(reply.innerHTML, "<p>Partial reply</p>\n");
 });
 
+test("subagent output stays in the trace without splitting main-chat Markdown", () => {
+  const renderTimeline = timelineRenderer();
+  const list = { node: new TestElement("div"), entries: [] };
+  renderTimeline(list, [
+    { kind: "text", text: "A **main" },
+    { kind: "subagent", index: 0 },
+    { kind: "reasoning", text: "Private to the trace", subagent: 0 },
+    { kind: "text", text: "Subagent output", subagent: 0 },
+    { kind: "text", text: " reply**." },
+  ], [], false, "complete");
+  assert.equal(list.node.children.length, 1);
+  assert.equal(list.node.firstElementChild.innerHTML, "<p>A <strong>main reply</strong>.</p>\n");
+});
+
 test("failed turns, tool-free replies and completed tool-only replies remain unfolded", () => {
   const renderTimeline = timelineRenderer();
   for (const [parts, status] of [

@@ -21,11 +21,21 @@ function definition(name: string, description: string, properties: Record<string
   } } };
 }
 
+const subagentMode = { type: "string", enum: ["blocking", "background"],
+  description: "Use blocking (default) when the next step needs the result. Use background to receive a task ID immediately and continue independent work. Background tasks may queue if the concurrency limit is reached. Call wait_subagent when ready to use its result." };
+
+export type SubagentDelegation = { kind: "registered"; name: string; task: string } | { kind: "temporary"; task: string };
+export const temporarySubagentLabel = "Temporary subagent";
+
 export const workspaceToolDefinitions: readonly ToolDefinition[] = [
   definition("run_subagent", "Delegate a self-contained task to a registered subagent. Include all necessary context and use its returned findings.", {
-    name: string, task: string, mode: { type: "string", enum: ["blocking", "background"],
-      description: "Use blocking (default) when the next step needs the result. Use background to receive a task ID immediately and continue independent work. Background tasks may queue if the concurrency limit is reached. Call wait_subagent when ready to use its result." },
+    name: string, task: string, mode: subagentMode,
   }, ["name", "task"]),
+  definition("run_temporary_subagent", "Delegate a one-off task without registering a role or supplying a role prompt. Uses the workspace's configured temporary subagent model (defaults to the parent conversation model) and base system instructions, without the parent conversation history.", {
+    folder: { ...string, description: "Optional workspace folder name. Only the active workspace folder is allowed." },
+    task: { ...string, description: "A self-contained task with the necessary context, scope, and expected result." },
+    mode: subagentMode,
+  }, ["task"]),
   definition("wait_subagent", "Collect the result of a background subagent in this turn, waiting if necessary.", { task_id: string }, ["task_id"]),
   definition("list_files", "Find paths in the workspace. Start with a directory or a file glob to orient yourself.", { directory: pathProperty, glob: flag }),
   definition("search_text", "Search files for a literal string. Returns paths, line numbers and matching lines. Narrow the glob for large projects.", { query: string, glob: flag }, ["query"]),
@@ -116,18 +126,21 @@ export class WorkspaceTools {
   get hasBackground() { return this.background.size > 0; }
 
   async collectBackground(): Promise<string[]> {
-    const results = await Promise.all([...this.background].map(async ([id, pending]) => {
+    const tasks = [...this.background];
+    const results = await Promise.all(tasks.map(async ([id, pending]) => {
       const result = await pending;
       return `${id} (${result.error ? "failed" : "complete"}):\n${limited(result.text)}`;
     }));
     this.background.clear();
+    if (!this.signal.aborted && tasks.length) this.onBackgroundResult?.(tasks.map(([id]) => id));
     return results;
   }
 
   constructor(private readonly active: vscode.WorkspaceFolder, private readonly signal: AbortSignal,
     private readonly review: ChangeReview, readonly definitions: readonly ToolDefinition[],
     private readonly skills: readonly WorkspaceSkill[] = [], private readonly autoApproveTerminal = () => false,
-    private readonly delegate?: (name: string, task: string) => Promise<ToolExecution>) {}
+    private readonly delegate?: (request: SubagentDelegation, taskId?: string) => Promise<ToolExecution>,
+    private readonly onBackgroundResult?: (taskIds: string[]) => void) {}
 
   private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
     const source = new vscode.CancellationTokenSource();
@@ -254,14 +267,25 @@ export class WorkspaceTools {
 
   private async execute(name: string, folder: vscode.WorkspaceFolder, args: Record<string, unknown>): Promise<string | ToolExecution> {
     switch (name) {
-      case "run_subagent": {
+      case "run_subagent":
+      case "run_temporary_subagent": {
         if (!this.delegate || !sameUri(folder.uri, this.active.uri)) throw new Error("Subagent delegation is unavailable for this folder.");
-        const agent = required(args, "name");
-        const task = required(args, "task");
-        if (args.mode === undefined || args.mode === "blocking") return this.delegate(agent, task);
+        const temporary = name === "run_temporary_subagent";
+        if (temporary) {
+          if (!vscode.workspace.workspaceFolders?.some(item => sameUri(item.uri, folder.uri))) {
+            throw new Error("Subagent delegation is unavailable for this folder.");
+          }
+          for (const key of Object.keys(args)) {
+            if (key !== "task" && key !== "mode" && key !== "folder") throw new Error(`Unexpected argument: ${key}.`);
+          }
+        }
+        const request: SubagentDelegation = temporary ? { kind: "temporary", task: required(args, "task") }
+          : { kind: "registered", name: required(args, "name"), task: required(args, "task") };
+        const agent = request.kind === "temporary" ? temporarySubagentLabel : request.name;
+        if (args.mode === undefined || args.mode === "blocking") return this.delegate(request);
         if (args.mode !== "background") throw new Error("Choose blocking or background mode.");
         const id = `subagent-${this.nextTask++}`;
-        const pending = this.delegate(agent, task).catch((error: unknown): ToolExecution => ({
+        const pending = this.delegate(request, id).catch((error: unknown): ToolExecution => ({
           text: `${agent}: ${error instanceof Error ? error.message : String(error)}`, error: true,
         }));
         this.background.set(id, pending);
@@ -274,6 +298,7 @@ export class WorkspaceTools {
         const result = await pending;
         this.background.delete(id);
         this.signal.throwIfAborted();
+        this.onBackgroundResult?.([id]);
         return result;
       }
       case "list_files": {

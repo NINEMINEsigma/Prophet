@@ -239,9 +239,12 @@ document.body.hidden = false;
     for (const row of subagentRows.values()) row.dispose?.();
     subagentRows.clear();
     const list = get("subagent-models");
-    list.hidden = !data.agents.length;
-    list.replaceChildren(...data.agents.map(agent => {
-      const key = JSON.stringify([data.folder, agent.name]);
+    const temporary = { name: t("settings.subagents.temporary"), description: t("settings.subagents.temporary.hint"),
+      preference: data.temporaryPreference, temporary: true };
+    list.hidden = !data.folder || !data.trusted;
+    const agents = list.hidden ? [] : [temporary, ...data.agents];
+    list.replaceChildren(...agents.map(agent => {
+      const key = JSON.stringify([data.folder, agent.temporary ? null : agent.name]);
       const row = element("div", undefined, "setting-row subagent-row");
       const summary = element("div", undefined, "subagent-summary");
       summary.append(element("strong", agent.name), element("small", agent.description));
@@ -249,10 +252,10 @@ document.body.hidden = false;
       const select = element("select");
       select.setAttribute("aria-label", t("settings.subagents.modelFor", { name: agent.name }));
       const profile = agent.model ? t("settings.subagents.useProfile", { model: agent.model }) : t("settings.subagents.defaultModel");
-      select.add(new Option(profile, "profile"));
+      if (!agent.temporary) select.add(new Option(profile, "profile"));
       select.add(new Option(t("settings.subagents.follow"), "follow"));
       for (const model of data.models) select.add(new Option(model.label, subagentValue(model.id)));
-      const savedValue = subagentValue(agent.preference);
+      const savedValue = subagentValue(agent.temporary ? agent.preference ?? null : agent.preference);
       if (typeof agent.preference === "string" && !data.models.some(model => model.id === agent.preference)) {
         const missing = new Option(t("settings.subagents.missingModel", { model: agent.preference }), savedValue);
         missing.disabled = true;
@@ -275,7 +278,8 @@ document.body.hidden = false;
         subagentWrites.set(key, { request, value });
         feedback.hidden = true;
         select.disabled = true;
-        postProphetMessage("settings-subagent-write", { folder: data.folder, name: agent.name, request, preference });
+        postProphetMessage("settings-subagent-write", { folder: data.folder, request, preference,
+          ...(agent.temporary ? { temporary: true } : { name: agent.name }) });
       });
       return row;
     }));

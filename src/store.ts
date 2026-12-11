@@ -4,7 +4,9 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { memoryUnchanged } from "./agent/memory-update-prompt";
 import { lifecycleContext, modelProfile, profileChanged, type ModelProfile } from "./agent/lifecycle";
+import { riperRoles, type RiperPhase, type RiperRole } from "./agent/riper-phase";
 import type { AgentTrace, ToolActivity } from "./agent/run";
+import type { ContextUsage } from "./context";
 import type { CallPayload, ModelCall, ModelCallKind } from "./call-record";
 import { turnInput } from "./context";
 import type { Model } from "./models";
@@ -434,6 +436,22 @@ export class Store {
     return record && { ...record, memoryBranches: this.memoryBranches(conversation, id) };
   }
 
+  lastRiperContext(conversation: string): { phase: RiperPhase; usage: ContextUsage } | undefined {
+    const roles = Object.entries(riperRoles) as [RiperRole, string][];
+    const row = this.db.prepare(`
+      SELECT json_extract(j.value, '$.riperPhase') AS phase, json_extract(j.value, '$.subagent') AS role,
+        json_extract(j.value, '$.context') AS usage
+      FROM turns, json_each(agent, '$.requests') j
+      WHERE conversation = ? AND ${visibleTurn}
+        AND json_extract(j.value, '$.purpose') = 'reply' AND json_type(j.value, '$.context') = 'object'
+        AND (json_type(j.value, '$.riperPhase') = 'text' OR (json_extract(agent, '$.riperIsolated') = 1
+          AND json_extract(j.value, '$.subagent') IN (${roles.map(() => "?").join(", ")})))
+      ORDER BY sequence DESC, j.key DESC LIMIT 1
+    `).get(conversation, ...roles.map(([, label]) => label));
+    const phase = row?.phase === "execute" ? "execute" : roles.find(([key, label]) => key === row?.phase || label === row?.role)?.[0];
+    if (phase && typeof row?.usage === "string") return { phase, usage: JSON.parse(row.usage) as ContextUsage };
+  }
+
   private projectRecord(conversation: string, id: string, visibleOnly: boolean) {
     const row = this.db.prepare(`
       SELECT sequence, question, agent, answer, status, error,
@@ -452,9 +470,19 @@ export class Store {
     const calls = this.db.prepare(`SELECT sequence, kind, turn, summary, payload IS NOT NULL AS hasPayload
       FROM model_call_details WHERE turn = ? ORDER BY sequence`).all(id)
       .map(call => ({ ...this.callSummary(call), hasPayload: Boolean(call.hasPayload) }));
+    let previousPhase: RiperRole | undefined;
+    const requests = (trace?.requests ?? []).map(request => {
+      if (!trace?.riperIsolated || request.riperPhase) return request;
+      const role = (Object.keys(riperRoles) as RiperRole[]).find(key => riperRoles[key] === request.subagent);
+      if (!role) return request;
+      const start = role !== previousPhase;
+      previousPhase = role;
+      return { ...request, riperPhase: role, riperStart: start || undefined };
+    });
     return {
       sequence: visibleSequence, changes, question: String(row.question), imageCount: Number(row.imageCount ?? 0), input: trace?.input,
-      ...inputs, requests: trace?.requests ?? [], timeline: replyTimeline(trace, answer),
+      riperIsolated: trace?.riperIsolated,
+      ...inputs, requests, subagents: trace?.subagents, timeline: replyTimeline(trace, answer),
       activity: turnActivity(trace) ?? [], answer, status: row.status, error: row.error ?? undefined, calls,
     };
   }

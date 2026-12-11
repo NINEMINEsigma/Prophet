@@ -92,10 +92,11 @@ test("control commands only reserve execute in a bound conversation", () => {
   assert.deepEqual(flow.riperCommand("/execute", true), { name: "execute", args: "" });
 });
 
-test("preparation rejects write and terminal calls at dispatch, even if the model invents them", async () => {
+test("RIPER exposes and dispatches delegation only in execution, within the bound root", async () => {
   const dispatched = [];
   const tools = {
-    definitions: ["read_file", "create_file", "run_terminal", "run_subagent"].map(name => ({ name, parameters: { properties: { folder: {}, path: {} } } })),
+    definitions: ["read_file", "create_file", "run_terminal", "run_subagent", "run_temporary_subagent", "wait_subagent"]
+      .map(name => ({ name, parameters: { properties: { folder: {}, path: {} } } })),
     async run(call) { dispatched.push(call.name); return { text: "run" }; },
   };
   const preparation = flow.riperTools(tools, false);
@@ -106,8 +107,17 @@ test("preparation rejects write and terminal calls at dispatch, even if the mode
   assert.equal((await preparation.run({ name: "read_file", arguments: '{"folder":"other"}' })).error, true);
   assert.equal((await preparation.run({ name: "read_file", arguments: '{"path":"app.txt"}' })).text, "run");
   const execution = flow.riperTools(tools, true);
-  assert.equal((await execution.run({ name: "run_subagent", arguments: "{}" })).error, true);
+  const delegation = ["run_subagent", "run_temporary_subagent", "wait_subagent"];
+  for (const name of delegation) {
+    assert.equal(preparation.definitions.some(tool => tool.name === name), false);
+    assert.equal((await preparation.run({ name, arguments: "{}" })).error, true);
+    const definition = execution.definitions.find(tool => tool.name === name);
+    assert.ok(definition);
+    assert.equal(Object.hasOwn(definition.parameters.properties, "folder"), false);
+    assert.equal((await execution.run({ name, arguments: '{"folder":"other"}' })).error, true);
+    assert.equal((await execution.run({ name, arguments: "{}" })).text, "run");
+  }
   assert.equal((await execution.run({ name: "create_file", arguments: '{"path":".prophet/./tasks/task.md"}' })).error, true);
   assert.equal((await execution.run({ name: "create_file", arguments: '{"path":"app.txt"}' })).text, "run");
-  assert.deepEqual(dispatched, ["read_file", "create_file"]);
+  assert.deepEqual(dispatched, ["read_file", ...delegation, "create_file"]);
 });

@@ -2,7 +2,7 @@
   "name": "prophet",
   "displayName": "Prophet",
   "description": "A VS Code coding agent with bring-your-own models, local conversations and inline completions.",
-  "version": "0.3.20",
+  "version": "0.3.26",
   "publisher": "prophet-local",
   "license": "MIT",
   "private": true,
@@ -65,6 +65,11 @@
       {
         "command": "prophet.attachExplorerResources",
         "title": "引用到 Prophet 对话"
+      },
+      {
+        "command": "prophet.browseMcpTools",
+        "title": "Browse MCP Tools",
+        "category": "Prophet"
       },
       {
         "command": "prophet.settings",

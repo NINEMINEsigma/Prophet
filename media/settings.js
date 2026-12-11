@@ -153,6 +153,243 @@ document.body.hidden = false;
     output.classList.toggle("settings-error", error);
   }
 
+  const mcpEndpoint = get("mcp-endpoint");
+  const mcpHttp = get("mcp-http");
+  const mcpStdio = get("mcp-stdio");
+  const mcpCommand = get("mcp-command");
+  const mcpArgs = get("mcp-args");
+  const mcpEnv = get("mcp-env");
+  const mcpDiscover = get("mcp-discover");
+  const mcpTools = get("mcp-tools");
+  let mcpRequest = 0;
+  let mcpAction;
+  const mcpName = get("mcp-name");
+  const mcpSelector = get("mcp-folder");
+  const mcpSave = get("mcp-form").querySelector('[type="submit"]');
+  let mcpFolder;
+  let mcpServers;
+  const mcpTimeout = get("mcp-timeout");
+  const mcpCancel = get("mcp-cancel");
+  let originalName;
+  let mcpFields;
+  let draftTools;
+
+  function clearMcpEditor() {
+    originalName = undefined;
+    mcpName.value = mcpEndpoint.value = "";
+    mcpHttp.checked = true;
+    mcpCommand.value = mcpArgs.value = mcpEnv.value = "";
+    mcpTimeout.value = "30000";
+    draftTools = undefined;
+    mcpTools.replaceChildren();
+  }
+  let mcpMessage;
+
+  function mcpStatus(key, params, error) {
+    mcpMessage = [key, params, error];
+    const output = get("mcp-status");
+    output.textContent = error ?? (key ? t(key, params) : "");
+    output.classList.toggle("settings-error", Boolean(error));
+  }
+
+  function editorConnection() {
+    if (mcpHttp.checked) {
+      const endpoint = mcpEndpoint.value.trim();
+      try {
+        const url = new URL(endpoint);
+        const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+        if (!url.username && !url.password && !url.search && !url.hash &&
+            (url.protocol === "https:" || (local && url.protocol === "http:"))) return { transport: "http", endpoint };
+      } catch { /* Incomplete URL. */ }
+      return { error: endpoint ? "mcp.invalid" : "" };
+    }
+    const command = mcpCommand.value.trim();
+    let args, env;
+    try { args = JSON.parse(mcpArgs.value.trim() || "[]"); } catch { /* Report below. */ }
+    try { env = JSON.parse(mcpEnv.value.trim() || "{}"); } catch { /* Report below. */ }
+    const string = value => typeof value === "string" && !value.includes("\0");
+    if (!Array.isArray(args) || !args.every(string)) return { error: "settings.mcp.badArgs" };
+    if (!env || typeof env !== "object" || Array.isArray(env) ||
+        !Object.entries(env).every(([key, value]) => key && !key.includes("=") && string(key) && string(value))) return { error: "settings.mcp.badEnv" };
+    if (!command || !string(command)) return { error: command ? "settings.mcp.badCommand" : "" };
+    return { transport: "stdio", command, args, env };
+  }
+
+  function mcpControls() {
+    const available = Boolean(lastSettings?.trusted && mcpSelector.value);
+    // Opening the file only replies on error, so it must not lock the page.
+    const busy = Boolean(mcpAction && mcpAction !== "open");
+    const editable = available && !busy && Boolean(mcpServers);
+    get("mcp-refresh").disabled = get("mcp-open").disabled = !available || busy;
+    const local = mcpStdio.checked;
+    get("mcp-http-fields").hidden = local;
+    get("mcp-stdio-fields").hidden = !local;
+    mcpEndpoint.required = !local;
+    mcpCommand.required = local;
+    mcpEndpoint.disabled = !editable || local;
+    mcpCommand.disabled = mcpArgs.disabled = mcpEnv.disabled = !editable || !local;
+    mcpHttp.disabled = mcpStdio.disabled = mcpName.disabled = mcpTimeout.disabled = mcpCancel.disabled = !editable;
+    mcpCancel.hidden = originalName === undefined;
+    get("mcp-editor-title").textContent = originalName === undefined ? t("settings.mcp.add") : t("settings.mcp.editing", { name: originalName });
+    const connection = editorConnection();
+    get("mcp-validation").textContent = connection.error ? t(connection.error) : "";
+    mcpDiscover.disabled = !editable || !connection.transport || !mcpTimeout.validity.valid;
+    mcpSave.disabled = mcpDiscover.disabled || !mcpName.value.trim();
+    for (const button of get("mcp-list").querySelectorAll("button")) button.disabled = !editable;
+  }
+
+  function renderTools(list, tools) {
+    list.replaceChildren();
+    for (const tool of tools ?? []) {
+      if (typeof tool?.name !== "string") continue;
+      const row = element("li", undefined, "setting-row setting-block");
+      row.append(element("strong", tool.name));
+      if (typeof tool.description === "string") row.append(element("small", tool.description));
+      if (tool.inputSchema != null) {
+        const details = element("details");
+        details.append(element("summary", t("settings.mcp.schema")), element("pre", JSON.stringify(tool.inputSchema, null, 2)));
+        row.append(details);
+      }
+      list.append(row);
+    }
+  }
+
+  function savedConnection(server) {
+    return server.transport === "stdio"
+      ? { transport: "stdio", command: server.command, args: server.args ?? [], env: Object.fromEntries(Object.entries(server.env ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) }
+      : { transport: "http", endpoint: server.endpoint };
+  }
+
+  function renderMcpServers() {
+    const list = get("mcp-list");
+    list.replaceChildren();
+    list.hidden = !mcpServers?.length;
+    get("mcp-empty").hidden = mcpServers?.length !== 0;
+    renderTools(mcpTools, draftTools);
+    for (const server of mcpServers ?? []) {
+      const { name, timeoutMs = 30000, tools, discoveredAt } = server;
+      const connection = savedConnection(server);
+      const local = connection.transport === "stdio";
+      const row = element("li", undefined, "setting-row");
+      const summary = element("div");
+      const description = local ? `${t("settings.mcp.local")} · ${connection.command}` : `Streamable HTTP · ${connection.endpoint}`;
+      summary.append(element("strong", name), element("small", description), element("small", `${t("settings.mcp.timeout")}: ${timeoutMs}`));
+      const actions = element("div", undefined, "setting-actions");
+      const edit = element("button", t("settings.mcp.edit"));
+      edit.addEventListener("click", () => {
+        clearMcpEditor();
+        originalName = name;
+        mcpTimeout.value = String(timeoutMs);
+        mcpName.value = name;
+        if (local) {
+          mcpStdio.checked = true;
+          mcpCommand.value = connection.command;
+          mcpArgs.value = JSON.stringify(connection.args);
+          mcpEnv.value = JSON.stringify(connection.env, null, 2);
+        } else mcpEndpoint.value = connection.endpoint;
+        mcpStatus();
+        mcpControls();
+        (local ? mcpCommand : mcpEndpoint).focus();
+      });
+      const remove = element("button", t("settings.mcp.delete"));
+      remove.addEventListener("click", () => sendMcp("delete", { name, ...connection, timeoutMs }));
+      const cached = Array.isArray(tools);
+      const discover = element("button", t(cached ? "settings.mcp.refreshTools" : "settings.mcp.discover"));
+      discover.addEventListener("click", () => sendMcp("discover", { name, ...connection, timeoutMs }, true));
+      actions.append(discover, edit, remove);
+      row.append(summary, actions);
+      const catalog = element("div", undefined, "mcp-catalog");
+      const date = new Date(discoveredAt ?? NaN);
+      catalog.append(element("small", cached ? t("settings.mcp.snapshot", {
+        date: Number.isFinite(date.getTime()) ? date.toLocaleString(prophetI18n.language) : "—"
+      }) : t("settings.mcp.noCache")));
+      if (cached && !tools.length) catalog.append(element("small", t("mcp.empty")));
+      if (cached && tools.length) {
+        const inventory = element("ul");
+        renderTools(inventory, tools);
+        catalog.append(inventory);
+      }
+      row.append(catalog);
+      list.append(row);
+    }
+    mcpControls();
+  }
+
+  function loadMcp() {
+    mcpAction = mcpServers = undefined;
+    clearMcpEditor();
+    get("mcp-path").textContent = "";
+    renderMcpServers();
+    if (!mcpSelector.value || !lastSettings?.trusted) {
+      mcpStatus(!mcpSelector.value ? "settings.skills.noFolder" : "settings.mcp.untrusted");
+      return;
+    }
+    sendMcp("load");
+  }
+
+  function sendMcp(action, fields = {}, fromList = false) {
+    const folder = mcpSelector.value;
+    if (!folder || !lastSettings?.trusted) return;
+    mcpAction = action;
+    mcpFields = { ...fields, fromList };
+    const statusKey = { load: "settings.mcp.loading", save: "settings.mcp.saving", discover: "settings.mcp.discovering" }[action];
+    mcpStatus(statusKey);
+    mcpControls();
+    postProphetMessage(`settings-mcp-${action}`, { folder, request: ++mcpRequest, ...fields });
+  }
+
+  function mcpResult(data) {
+    if (page !== "mcp" || data.folder !== mcpSelector.value || !lastSettings?.trusted ||
+      data.type !== `settings-mcp-${mcpAction}` || data.request !== mcpRequest) return;
+    const action = mcpAction;
+    mcpAction = undefined;
+    if (["load", "save", "delete"].includes(action)) {
+      get("mcp-path").textContent = data.path;
+      if (!data.error) {
+        mcpServers = data.servers;
+        if (action === "save" || (action === "delete" && originalName === mcpFields.name)) clearMcpEditor();
+      }
+      renderMcpServers();
+    } else mcpControls();
+    if (data.error) return mcpStatus(undefined, undefined, data.error);
+    if (action !== "discover") {
+      mcpStatus(action === "save" ? "settings.mcp.saved" : action === "delete" ? "settings.mcp.deleted" : undefined,
+        { name: mcpFields.name });
+      return;
+    }
+    const tools = Array.isArray(data.tools) ? data.tools : [];
+    const server = mcpServers.find(item => item.name === mcpFields.name &&
+      JSON.stringify(savedConnection(item)) === JSON.stringify(savedConnection(mcpFields)) &&
+      (item.timeoutMs ?? 30000) === mcpFields.timeoutMs);
+    if (server) Object.assign(server, { tools, discoveredAt: data.discoveredAt });
+    if (!mcpFields.fromList) draftTools = tools;
+    renderMcpServers();
+    const count = tools.length;
+    mcpStatus(count ? "settings.mcp.found" : "mcp.empty", { count });
+  }
+
+  for (const input of [mcpName, mcpHttp, mcpStdio, mcpEndpoint, mcpCommand, mcpArgs, mcpEnv, mcpTimeout]) input.addEventListener("input", () => {
+    draftTools = undefined;
+    mcpTools.replaceChildren();
+    mcpStatus();
+    mcpControls();
+  });
+  mcpCancel.addEventListener("click", () => {
+    clearMcpEditor();
+    mcpStatus();
+    mcpControls();
+    mcpName.focus();
+  });
+  const editorFields = () => ({ name: mcpName.value.trim(), ...editorConnection(), timeoutMs: mcpTimeout.valueAsNumber });
+  get("mcp-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!mcpSave.disabled) sendMcp("save", { ...editorFields(), ...(originalName === undefined ? {} : { originalName }) });
+  });
+  mcpDiscover.addEventListener("click", () => sendMcp("discover", editorFields()));
+  get("mcp-refresh").addEventListener("click", loadMcp);
+  get("mcp-open").addEventListener("click", () => sendMcp("open"));
+  mcpSelector.addEventListener("change", () => { mcpFolder = mcpSelector.value; loadMcp(); });
+
   function open(pageName, turnId) {
     if (!navigation.some(button => button.dataset.page === pageName)) return;
     hideTooltip();
@@ -167,6 +404,7 @@ document.body.hidden = false;
     }
     notice("");
     window.scrollTo(0, 0);
+    if (page === "mcp") loadMcp();
     if (page === "models") postProphetMessage("models-ready");
     if (page === "usage") postProphetMessage("settings-usage");
     if (page === "skills") loadSkills();
@@ -190,6 +428,7 @@ document.body.hidden = false;
   }
 
   function state(data) {
+    const previousMcpFolder = mcpSelector.value;
     const previousMemoryFolder = get("memory-folder").value;
     const previousTrust = lastSettings?.trusted;
     lastSettings = data;
@@ -200,13 +439,14 @@ document.body.hidden = false;
     }
     get("data-file").textContent = data.dataFile;
     for (const [id, previous] of [["prompt-folder", promptFolder], ["skills-folder", skillsFolder],
-      ["subagent-folder", subagentFolder], ["memory-folder", memoryFolder]]) {
+      ["subagent-folder", subagentFolder], ["memory-folder", memoryFolder], ["mcp-folder", mcpFolder]]) {
       const selector = get(id);
       const selected = previous ?? data.folder;
       selector.replaceChildren(...data.folders.map(folder => new Option(folder.name, folder.id)));
       if (data.folders.some(folder => folder.id === selected)) selector.value = selected;
       selector.hidden = data.folders.length < 2;
     }
+    if (page === "mcp" && (previousMcpFolder !== mcpSelector.value || previousTrust !== data.trusted)) loadMcp();
     get("refresh-prompts").disabled = !data.trusted || !get("prompt-folder").value;
     if (page === "skills") loadSkills();
     if (page === "memory" && (previousMemoryFolder !== get("memory-folder").value || previousTrust !== data.trusted)) loadMemory();
@@ -550,6 +790,8 @@ document.body.hidden = false;
     hideTooltip();
     prophetI18n.apply(document);
     if (lastSettings) state(lastSettings);
+    if (page === "mcp") renderMcpServers();
+    if (mcpMessage) mcpStatus(...mcpMessage);
     if (lastSkills && page === "skills") showSkills(lastSkills);
     if (page === "memory") loadMemory();
     if (lastCalls && page === "calls") callRows(lastCalls);
@@ -561,6 +803,11 @@ document.body.hidden = false;
   window.addEventListener("message", ({ data }) => {
     switch (data.type) {
       case "settings-view": open(data.page, data.turn); break;
+      case "settings-mcp-load":
+      case "settings-mcp-open":
+      case "settings-mcp-delete":
+      case "settings-mcp-save":
+      case "settings-mcp-discover": mcpResult(data); break;
       case "settings-state": state(data); break;
       case "settings-language":
         prophetI18n.setLanguage(data.language);

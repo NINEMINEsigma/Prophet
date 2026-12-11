@@ -7,6 +7,7 @@ import { WorkspacePrompts } from "./agent/workspace-prompts";
 import { Chat } from "./chat";
 import { EditorFeatures, inlineDocumentSelector } from "./editor";
 import { t } from "./i18n";
+import { browseMcpTools } from "./mcp-command";
 import { ModelManager } from "./model-manager";
 import { ChangeReview } from "./review";
 import { SettingsPanel } from "./settings-panel";
@@ -77,6 +78,7 @@ export async function activate(context: vscode.ExtensionContext) {
       }
       if (event.affectsConfiguration("prophet.agent.autoApproveTerminal")) chat.refreshAll();
     }),
+    register("prophet.browseMcpTools", browseMcpTools),
     register("prophet.settings", () => settings.show()),
     register("prophet.configure", () => settings.show("models")),
     register("prophet.addModel", () => settings.show("models", { add: true })),

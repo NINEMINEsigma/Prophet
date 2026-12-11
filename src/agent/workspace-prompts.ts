@@ -155,6 +155,31 @@ async function migrateMemoryUpdatePrompt(folder: vscode.WorkspaceFolder, root: v
   await fs.writeFile(file, Buffer.from(defaultMemoryUpdatePrompt + "\n"));
 }
 
+async function restoreWorkspaceConfig(folder: vscode.WorkspaceFolder, root: vscode.Uri) {
+  if (!vscode.workspace.isTrusted) return;
+  const isDirty = (uri: vscode.Uri) => vscode.workspace.textDocuments.some(doc => doc.isDirty && doc.uri.toString() === uri.toString());
+  const rule = "/mcp.json";
+  const ignore = vscode.Uri.joinPath(root, ".gitignore");
+  if (!isDirty(ignore)) {
+    const info = await statIfExists(ignore);
+    if (!info) {
+      await restoreFile(root, ".gitignore", `/memory/\n/tasks/\n${rule}`);
+    } else if (info.type === vscode.FileType.File && info.permissions !== vscode.FilePermission.Readonly && info.size <= 1_000_000) {
+      await inFolder(folder, ignore);
+      const bytes = Buffer.from(await fs.readFile(ignore));
+      const text = bytes.toString("utf8");
+      if (!text.includes("\0") && Buffer.from(text).equals(bytes) && !text.replace(/^\uFEFF/, "").split(/\r?\n/).includes(rule) && !isDirty(ignore)) {
+        const eol = text.includes("\r\n") ? "\r\n" : "\n";
+        const separator = text && !text.endsWith("\n") ? eol : "";
+        await fs.writeFile(ignore, Buffer.from(text + separator + rule + eol));
+      }
+    }
+  }
+  if (!isDirty(vscode.Uri.joinPath(root, "mcp.json"))) {
+    await restoreFile(root, "mcp.json", JSON.stringify({ mcpServers: {} }, null, 2));
+  }
+}
+
 async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: vscode.Uri) {
   const root = vscode.Uri.joinPath(folder.uri, ".prophet");
   if (deleted && !deleted.path.startsWith(root.path + "/")) return;
@@ -179,7 +204,7 @@ async function restoreMissingPrompts(folder: vscode.WorkspaceFolder, deleted?: v
     const registeredNames = new Set(agents.map(({ name }) => name));
     const files = (await defaultSubagentTemplates()).filter(({ name }) => !registeredNames.has(name));
     await restorePromptFiles(folder, vscode.Uri.joinPath(root, "subagents"), files);
-    await restoreFile(root, ".gitignore", "/memory/\n/tasks/");
+    await restoreWorkspaceConfig(folder, root);
     const memory = vscode.Uri.joinPath(root, "memory");
     await fs.createDirectory(memory);
     await inFolder(folder, memory);

@@ -13,6 +13,9 @@ import { discoverWorkspaceSkills } from "./agent/workspace-skills";
 import { automaticTitleSetting } from "./chat-title";
 import { updateProphetSetting } from "./configuration";
 import { language, t } from "./i18n";
+import { discoverMcpTools } from "./mcp-client";
+import { discoverStdioTools } from "./mcp-stdio";
+import { mcpConnection, mcpConfigPath, mcpConfigUri, mcpFolder, mcpTimeout, savedSettings, storeCatalog, updateMcpConfig } from "./mcp-config";
 import type { ModelManager, ModelTestResult } from "./model-manager";
 import { asObject, modelDraft, protocols, type Model } from "./models";
 import type { TerminalApproval } from "./terminal-approval";
@@ -26,7 +29,7 @@ interface ModelOperation {
   readonly controller: AbortController;
 }
 
-type Page = "general" | "agent" | "skills" | "memory" | "models" | "calls" | "usage";
+type Page = "general" | "agent" | "skills" | "memory" | "mcp" | "models" | "calls" | "usage";
 const settingsCommands = {
   refreshPrompts: "prophet.refreshWorkspacePrompts", revealData: "prophet.openData", backup: "prophet.backup",
 } as const;
@@ -39,6 +42,15 @@ export class SettingsPanel implements vscode.Disposable {
   private folder?: string;
   private openAdd = false;
   private operation?: ModelOperation;
+  private mcpDiscovery?: AbortController;
+  private mcpQueue = Promise.resolve();
+  private catalogRequest?: { folder: unknown; name: unknown };
+
+  private queueMcp<T>(run: () => Promise<T>) {
+    const result = this.mcpQueue.then(run);
+    this.mcpQueue = result.then(() => {}, () => {});
+    return result;
+  }
 
   constructor(private readonly extensionUri: vscode.Uri, private readonly models: ModelManager,
     private readonly store: Store, readonly terminalApproval: TerminalApproval, private readonly refreshChat: () => void,
@@ -77,6 +89,8 @@ export class SettingsPanel implements vscode.Disposable {
     panel.onDidDispose(() => {
       subscription.dispose();
       visibility.dispose();
+      this.mcpDiscovery?.abort();
+      this.mcpDiscovery = undefined;
       this.operation?.controller.abort();
       this.operation = undefined;
       this.ready = false;
@@ -222,6 +236,95 @@ export class SettingsPanel implements vscode.Disposable {
         }
         this.postSettings();
         return;
+      case "settings-mcp-load":
+      case "settings-mcp-save":
+      case "settings-mcp-delete":
+      case "settings-mcp-open": {
+        const { request, folder: id } = message;
+        if (typeof request !== "number") return;
+        const reply = { type, request, folder: id, path: mcpConfigPath };
+        this.mcpQueue = this.mcpQueue.then(async () => {
+          if (panel !== this.panel) return;
+          const folder = mcpFolder(id);
+          await this.prompts.get(folder);
+          if (type === "settings-mcp-open") {
+            const uri = await mcpConfigUri(folder);
+            if (panel === this.panel) await vscode.window.showTextDocument(uri, { preview: false });
+            return;
+          }
+          const pending = this.catalogRequest;
+          if (type !== "settings-mcp-load" && pending && pending.folder === id &&
+              (pending.name === message.name || pending.name === message.originalName)) this.catalogRequest = undefined;
+          const servers = await updateMcpConfig(folder, type, message.name, message, this.workspaceState,
+            message.originalName);
+          mcpFolder(id);
+          if (panel === this.panel) void panel.webview.postMessage({ ...reply, servers });
+        }).catch(error => {
+          if (panel === this.panel) void panel.webview.postMessage({ ...reply, servers: [],
+            error: error instanceof Error ? error.message : t("settings.error.operation") });
+        });
+        return;
+      }
+      case "settings-mcp-discover": {
+        const { request } = message;
+        if (typeof request !== "number") return;
+        this.mcpDiscovery?.abort();
+        const controller = new AbortController();
+        this.mcpDiscovery = controller;
+        try {
+          const folder = mcpFolder(message.folder);
+          const connection = mcpConnection(message);
+          if (connection.transport === "stdio" && folder.uri.scheme !== "file") {
+            throw new Error("Stdio discovery requires a trusted file workspace folder.");
+          }
+          const timeoutMs = mcpTimeout(message.timeoutMs) ?? 30000;
+          const candidate = { folder: message.folder, name: message.name };
+          const settings = await this.queueMcp(async () => {
+            if (controller.signal.aborted) return;
+            this.catalogRequest = candidate;
+            return savedSettings(folder, candidate.name, connection, timeoutMs);
+          });
+          if (controller.signal.aborted) return;
+          mcpFolder(message.folder);
+          let tools: Awaited<ReturnType<typeof discoverMcpTools>>;
+          if (connection.transport === "stdio") {
+            const { command, args, env } = connection;
+            const cwd = folder.uri.fsPath;
+            const detail = [`Workspace root: ${JSON.stringify(cwd)}`, `Command: ${JSON.stringify(command)}`,
+              `Arguments: ${JSON.stringify(args)}`, `Environment keys: ${JSON.stringify(Object.keys(env))}`].join("\n");
+            const run = "Run for Discovery";
+            const choice = await vscode.window.showWarningMessage("Run this MCP server to discover its tools?",
+              { modal: true, detail }, run);
+            mcpFolder(message.folder);
+            if (controller.signal.aborted || panel !== this.panel) return;
+            if (choice !== run) throw new Error("Stdio discovery cancelled.");
+            tools = await discoverStdioTools({ command, args, env, cwd }, controller.signal, timeoutMs);
+          } else {
+            tools = await discoverMcpTools(new URL(connection.endpoint), controller.signal, timeoutMs);
+          }
+          const discoveredAt = Date.now();
+          await this.queueMcp(async () => {
+            mcpFolder(message.folder);
+            if (controller.signal.aborted || panel !== this.panel) return;
+            if (settings && this.catalogRequest === candidate && typeof candidate.name === "string" &&
+                settings === await savedSettings(folder, candidate.name, connection, timeoutMs) && !controller.signal.aborted) {
+              await storeCatalog(this.workspaceState, { folder: folder.uri.toString(), name: candidate.name, settings, tools, discoveredAt });
+            }
+            mcpFolder(message.folder);
+            if (!controller.signal.aborted) void panel.webview.postMessage({ type, folder: message.folder, request, tools, discoveredAt });
+          });
+        } catch (error) {
+          if (panel === this.panel && !controller.signal.aborted) {
+            void panel.webview.postMessage({ type, folder: message.folder, request, tools: [], error: error instanceof Error ? error.message : t("settings.error.operation") });
+          }
+        } finally {
+          if (this.mcpDiscovery === controller) {
+            this.mcpDiscovery = undefined;
+            this.catalogRequest = undefined;
+          }
+        }
+        return;
+      }
       case "settings-command": {
         const action = message.action;
         if (typeof action === "string" && Object.hasOwn(settingsCommands, action)) {

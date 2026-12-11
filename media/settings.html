@@ -35,6 +35,10 @@
           <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h4l1 1h5v9H3z"/><path d="M5 7h6m-6 3h6"/></svg>
           <span data-i18n="settings.memory.title">Memory</span>
         </button>
+        <button type="button" data-page="mcp">
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h10v4H3zm0 6h10v4H3zM5 5h1m-1 6h1"/></svg>
+          <span>MCP</span>
+        </button>
         <button type="button" data-page="models">
           <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 2h6v3H5z"/><path d="M2 9h12v5H2z"/><path d="M8 5v4"/></svg>
           <span data-i18n="settings.nav.models">模型</span>
@@ -129,6 +133,78 @@
               </div>
             </form>
           </div>
+        </div>
+      </section>
+      <section id="page-mcp" class="settings-page" aria-labelledby="mcp-title" hidden>
+        <header class="settings-heading">
+          <h1 id="mcp-title">MCP</h1>
+          <div class="setting-actions">
+            <select id="mcp-folder" aria-label="工作区根目录" data-i18n-aria="settings.folder" hidden></select>
+            <button type="button" id="mcp-open" data-i18n="settings.mcp.open" disabled>打开配置文件</button>
+            <button type="button" id="mcp-refresh" data-i18n="settings.calls.refresh" disabled>刷新列表</button>
+          </div>
+        </header>
+        <p id="mcp-path" class="skills-path"></p>
+        <div class="settings-group">
+          <h2 data-i18n="settings.mcp.server">工作区服务器</h2>
+          <p id="mcp-empty" data-i18n="settings.mcp.empty" hidden>尚未配置服务器。</p>
+          <ul id="mcp-list" class="settings-card" data-i18n-aria="settings.mcp.server" hidden></ul>
+          <h2 id="mcp-editor-title" data-i18n="settings.mcp.add">添加服务器</h2>
+          <form id="mcp-form" class="settings-card setting-row setting-block" aria-labelledby="mcp-editor-title">
+            <label for="mcp-name"><strong data-i18n="settings.mcp.name">服务器名称</strong></label>
+            <input id="mcp-name" type="text" autocomplete="off" spellcheck="false" required>
+            <fieldset class="mcp-transport">
+              <legend data-i18n="settings.mcp.transport">连接方式</legend>
+              <label><input type="radio" name="transport" id="mcp-http" value="http" checked><span>Streamable HTTP</span></label>
+              <label><input type="radio" name="transport" id="mcp-stdio" value="stdio"><span data-i18n="settings.mcp.local">本地 · stdio</span></label>
+            </fieldset>
+            <div class="mcp-fields" id="mcp-http-fields">
+              <label for="mcp-endpoint"><strong data-i18n="settings.mcp.endpoint">服务器 URL</strong></label>
+              <input id="mcp-endpoint" type="url" autocomplete="off" spellcheck="false" required aria-describedby="mcp-validation">
+            </div>
+            <div class="mcp-fields" id="mcp-stdio-fields" hidden>
+              <small data-i18n="settings.mcp.localHint"></small>
+              <label for="mcp-command" data-i18n="settings.mcp.command"></label>
+              <input id="mcp-command" type="text" placeholder="node" autocomplete="off" spellcheck="false" aria-describedby="mcp-validation">
+              <label for="mcp-args" data-i18n="settings.mcp.args"></label>
+              <textarea id="mcp-args" rows="2" placeholder='["/path/to/server.js"]' spellcheck="false" aria-describedby="mcp-validation"></textarea>
+              <label for="mcp-env" data-i18n="settings.mcp.env"></label>
+              <textarea id="mcp-env" rows="2" placeholder='{"LOG_LEVEL": "info"}' spellcheck="false" aria-describedby="mcp-validation"></textarea>
+            </div>
+            <small id="mcp-validation" class="settings-error" aria-live="polite"></small>
+            <label for="mcp-timeout"><strong data-i18n="settings.mcp.timeout">超时（毫秒）</strong></label>
+            <input id="mcp-timeout" type="number" min="1000" max="120000" step="1" value="30000" required aria-describedby="mcp-range">
+            <small id="mcp-range" data-i18n="settings.mcp.range"></small>
+            <small id="mcp-hint" data-i18n="settings.mcp.hint"></small>
+            <div class="setting-actions">
+              <button type="submit" data-i18n="settings.save">保存</button>
+              <button id="mcp-cancel" type="button" data-i18n="settings.mcp.cancel" hidden>取消编辑</button>
+              <button id="mcp-discover" type="button" data-i18n="settings.mcp.discover" disabled>发现工具</button>
+            </div>
+          </form>
+          <p id="mcp-status" role="status" aria-atomic="true"></p>
+          <ul id="mcp-tools" class="settings-card" aria-label="发现的工具" data-i18n-aria="settings.mcp.tools"></ul>
+          <details class="mcp-help settings-card">
+            <summary data-i18n="settings.mcp.format">配置文件格式</summary>
+            <code>.prophet/mcp.json</code>
+            <pre>{
+  "mcpServers": {
+    "docs": {
+      "url": "https://docs.example.com/mcp",
+      "timeoutMs": 30000
+    },
+    "local-docs": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/server.js"],
+      "env": {"LOG_LEVEL": "info"}
+    }
+  }
+}</pre>
+            <p data-i18n="settings.mcp.fields"></p>
+            <p data-i18n="settings.mcp.httpHelp"></p>
+            <p data-i18n="settings.mcp.limits"></p>
+          </details>
         </div>
       </section>
       <section id="page-agent" class="settings-page" aria-labelledby="agent-title" hidden>

@@ -115,9 +115,25 @@ function toolWithPrompt(tool: ToolDefinition, source: string) {
     const name = sections[index];
     if (!Object.hasOwn(properties, name)) throw new Error(`tools/${tool.name}.md refers to unknown parameter "${name}".`);
     const text = sections[index + 1].trim();
+    // Old generated path hints must not hide absolute-path support after upgrading.
+    if ((name === "path" || name === "directory") && text === "Path relative to the selected workspace folder.") continue;
+    if (tool.name === "read_media" && name === "mode" && text === "Omit for images. Video defaults to one frame, sound files to a waveform image (not speech recognition). Use audio only with a known audio-capable OpenAI Chat model for actual sound.") continue;
+    if (tool.name === "read_media" && name === "as_user" && /^Set true to attach images as user-role context if a gateway rejects media in tool results\./.test(text)) continue;
     if (text) properties[name] = { ...asObject(properties[name]), description: text };
   }
-  return { ...tool, description: description.trim() || tool.description, parameters: { ...tool.parameters, properties } };
+  const legacy = tool.description.replace("in the workspace or at an absolute local path", "in the workspace")
+    .replace("in a file using the editor", "in a workspace file using the editor")
+    .replace("Problems for a file or folder", "Problems for a workspace file or folder")
+    .replace("Read media.", "Read workspace media.")
+    .replace("The last four attachments remain available until summarization or turn end.", "Attachments are available only on the next request; record observations before continuing.");
+  const custom = description.trim();
+  if (tool.name === "read_media" && /^Read images \(\d+ MiB\), sound or video\./.test(custom)) {
+    return { ...tool, parameters: { ...tool.parameters, properties } };
+  }
+  if (tool.name === "read_media" && /^Read (?:workspace )?media\. PNG\/JPEG\/GIF\/WebP up to 5 MiB are sent as images\. Trusted local workspaces with FFmpeg can sample MP4\/MOV\/WebM\/MKV\/AVI frames and read sound from these or WAV\/MP3\/M4A\/OGG\/Opus\/FLAC\/AAC\. (?:The last four attachments remain available until summarization or turn end\.|Attachments are available only on the next request; record observations before continuing\.) Read up to four per batch\.$/.test(custom)) {
+    return { ...tool, parameters: { ...tool.parameters, properties } };
+  }
+  return { ...tool, description: custom && custom !== legacy ? custom : tool.description, parameters: { ...tool.parameters, properties } };
 }
 
 async function restoreFile(parent: vscode.Uri, filename: string, content: string) {

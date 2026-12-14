@@ -869,6 +869,41 @@ main {
 
 .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 
+.chat-tab.waiting .tab-label::before {
+  content: "";
+  display: inline-block;
+  width: .55em;
+  height: .55em;
+  margin-inline-end: .45em;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: .1em;
+}
+
+#ask-user {
+  margin-bottom: 5px;
+  padding: 2px 5px 7px 9px;
+  border-inline-start: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.ask-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  color: var(--accent);
+  font-size: .92em;
+}
+#dismiss-question { flex: none; }
+#ask-text, .ask-exchange {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+#ask-text { max-height: 22dvh; overflow: auto; }
+#ask-text:focus-visible { outline: 1px solid var(--vscode-focusBorder, var(--accent)); }
+.ask-exchange strong { display: block; margin-top: 6px; color: var(--muted); font-size: .92em; }
+
 #agent-run-status:not(:empty) {
   display: flex;
   align-items: center;

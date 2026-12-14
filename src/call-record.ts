@@ -123,7 +123,10 @@ export class CallRecording {
     this.call.requestBytes = Buffer.byteLength(body);
     if (!this.payload) return;
     this.payload.headers = headersToSave;
-    const filtered = this.redact(JSON.stringify(JSON.parse(body), (key, value) => sensitiveField.test(key) ? "[redacted]" : value));
+    const filtered = this.redact(JSON.stringify(JSON.parse(body), (key, value) => {
+      if ((key === "url" || key === "file_data") && typeof value === "string" && value.startsWith("data:video/")) return "[inline video omitted]";
+      return sensitiveField.test(key) ? "[redacted]" : value;
+    }));
     const bytes = Buffer.from(filtered);
     this.payload.request = bytes.subarray(0, payloadLimit).toString();
     this.payload.requestTruncated = bytes.length > payloadLimit;

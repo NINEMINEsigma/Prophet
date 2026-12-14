@@ -49,6 +49,11 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
 
   private get view(): vscode.WebviewView | undefined { return (this.owner ?? this).sidebar; }
   private active?: AbortController;
+  // The parent and background subagents share one composer per conversation.
+  private readonly questions: {
+    prompt: { id: string; text: string };
+    resolve: (answer?: string) => void;
+  }[] = [];
   private attachment?: Attachment;
   private pendingReferences: string[] = [];
   private edit?: { target: TurnTarget; older: boolean; attachment?: Attachment };
@@ -236,6 +241,13 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           </section>
           <form class="composer" aria-label="${t("chat.composer.label")}" novalidate>
             <div id="agent-run-status" role="status"></div>
+            <section id="ask-user" aria-labelledby="ask-label" hidden>
+              <div class="ask-heading">
+                <strong id="ask-label">${t("chat.ask.waiting")}</strong>
+                <button type="button" id="dismiss-question" class="subtle">${t("chat.ask.dismiss")}</button>
+              </div>
+              <div id="ask-text" role="status" tabindex="0"></div>
+            </section>
             <div id="editing" class="composer-context" hidden>
               <span>${t("chat.composer.editing")}</span>
               <button type="button" id="cancel-edit" class="subtle">${t("chat.composer.cancelEdit")}</button>
@@ -337,6 +349,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const titles = new Map(conversations.map(item => [item.id, item.title]));
     const tabs = [...root.tabs.values()].map(tab => ({
       id: tab.conversation, title: titles.get(tab.conversation) ?? t("chat.tab.untitled"), busy: tab.busy,
+      questionId: tab.questions[0]?.prompt.id,
     }));
     const models = this.store.models().map(({ id, label }) => ({ id, label }));
     const page = current ? this.store.turnPage(current.id, this.limit) : undefined;
@@ -349,7 +362,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const last = riper && !this.activeContext ? this.store.lastRiperContext(this.conversation) : undefined;
     const contextScope: RiperContextScope | undefined = last ? { phase: last.phase, timing: "last" } : liveScope;
     this.post({
-      type: "state", models, tabs, autoApprove: this.autoApproveTerminal(),
+      type: "state", models, tabs, autoApprove: this.autoApproveTerminal(), pendingQuestion: this.questions[0]?.prompt,
       immediateCommands: [...builtinCommands.filter(item => item.immediate).map(item => item.name),
         ...(task ? ["riper-links"] : [])], overflow: this.overflow(), selected: this.models.selected("chat")?.id,
       conversation: this.conversation, title: current?.title, busy: this.busy, runPhase: this.runPhase, accepted, hasHistory: conversations.length > 0,
@@ -482,7 +495,18 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const message = asObject(value);
     if (this.disposed) return;
     switch (message.type) {
-      case "send": if (typeof message.question === "string") await this.send(message.question); return;
+      case "answer-question":
+      case "dismiss-question": {
+        const current = this.questions[0];
+        if (!current || message.id !== current.prompt.id) return;
+        const answer = message.type === "answer-question" && typeof message.answer === "string" ? message.answer.trim() : undefined;
+        if (message.type === "answer-question" && !answer) return;
+        this.questions.shift();
+        current.resolve(answer);
+        this.refresh();
+        return;
+      }
+      case "send": if (!this.questions.length && typeof message.question === "string") await this.send(message.question); return;
       case "new": this.openTab(randomUUID()); return;
       case "select-tab": if (typeof message.id === "string" && this.owner?.tabs.has(message.id)) this.openTab(message.id); return;
       case "close-tab": if (typeof message.id === "string") this.closeTab(message.id); return;
@@ -1145,6 +1169,18 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       const childUsage: Usage[] = [];
       const updateUsage = () => { usage = childUsage.reduce(addUsage, parentUsage); };
       const autoApprove = () => this.autoApproveTerminal();
+      const askUser = (text: string) => {
+        abort.signal.throwIfAborted();
+        return new Promise<string | undefined>(resolve => {
+          this.questions.push({ prompt: { id: randomUUID(), text }, resolve });
+          if (this.questions.length === 1) this.refresh();
+        });
+      };
+      abort.signal.addEventListener("abort", () => {
+        const pending = this.questions.splice(0);
+        for (const question of pending) question.resolve(); // WorkspaceTools rethrows the abort.
+        if (pending.length) this.refresh();
+      }, { once: true });
       tools = folder && workspaceDefinitions ? new WorkspaceTools(folder, abort.signal, this.review, workspaceDefinitions, skills, autoApprove,
         (delegation, taskId) => {
           const { task } = delegation;
@@ -1167,7 +1203,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
             }
             entry.modelLabel = selected.label;
             const childWorkspaceTools = new WorkspaceTools(folder, abort.signal, this.review,
-              workspaceDefinitions.filter(tool => tool.name !== "run_subagent" && tool.name !== "run_temporary_subagent" && tool.name !== "wait_subagent"), skills, autoApprove);
+              workspaceDefinitions.filter(tool => tool.name !== "run_subagent" && tool.name !== "run_temporary_subagent" && tool.name !== "wait_subagent"), skills, autoApprove, undefined, undefined, askUser);
             const childTools = executing ? riperTools(childWorkspaceTools, true) : childWorkspaceTools;
             if (executing) childSystem += "\n\nThis assignment is part of RIPER-5 EXECUTE. Work only on the delegated task, in the bound workspace and on the existing branch. Do not edit Prophet's managed task record.";
             const childContext = assembleTurnContext(skillInput ? [skillInput] : [], { ...sessionInput, subagents: null });
@@ -1198,7 +1234,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           if (!indices.length) return;
           timeline.push({ kind: "subagent-join", indices });
           if (save("running")) invalidateTrace();
-        }) : undefined;
+        }, askUser) : undefined;
       const workspaceTools = tools;
       const agentTools: Parameters<typeof runAgent>[5] = memory && workspaceTools ? memoryTools(workspaceTools, memory.folder) : chatIds.size && definitions ? {
         definitions,

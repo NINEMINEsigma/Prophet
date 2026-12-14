@@ -1,4 +1,4 @@
-Find paths in the workspace. Start with a directory or a file glob to orient yourself.
+Find paths in the workspace or at an absolute local path. Start with a directory or a file glob to orient yourself.
 
 ## Parameter `folder`
 
@@ -6,7 +6,7 @@ Optional workspace folder name. Defaults to the active workspace folder.
 
 ## Parameter `directory`
 
-Path relative to the selected workspace folder.
+Workspace-relative path or absolute local path, including outside the workspace. Use external paths only for the requested task.
 
 ## Parameter `glob`
 

@@ -35,6 +35,7 @@
   const saved = vscode.getState() ?? {};
   const drafts = saved.drafts ?? (saved.conversation ? { [saved.conversation]: saved } : {});
   let draft = {};
+  let submittingAnswer;
   let tabSignature = "";
   let modelSearch = "";
   let lastModelKey = 0;
@@ -56,7 +57,11 @@
 
   function keepDraft() {
     if (!state) return;
-    draft = { conversation: state.conversation, question: question.value, beforeEdit: draft.beforeEdit, inserted: draft.inserted };
+    if (state.pendingQuestion) {
+      draft.answer = { id: state.pendingQuestion.id, text: question.value };
+    } else {
+      draft = { conversation: state.conversation, question: question.value, beforeEdit: draft.beforeEdit, inserted: draft.inserted };
+    }
     drafts[state.conversation] = draft;
     vscode.setState({ drafts });
     updateSendButton();
@@ -68,12 +73,32 @@
   }
 
   function updateSendButton() {
+    if (state?.pendingQuestion) {
+      const sending = submittingAnswer === state.pendingQuestion.id;
+      get("send").hidden = false;
+      get("send").disabled = sending || !question.value.trim();
+      get("dismiss-question").disabled = question.readOnly = sending;
+      return;
+    }
     const blocked = Boolean(pendingMention) || readingImages || !state || (state.busy && !immediateCommand());
     get("send").hidden = Boolean(state?.busy && blocked);
     get("send").disabled = blocked;
   }
 
+  function respondToQuestion(dismiss) {
+    const id = state?.pendingQuestion?.id;
+    const answer = question.value.trim();
+    if (!id || submittingAnswer === id || (!dismiss && !answer)) return;
+    submittingAnswer = id;
+    updateSendButton();
+    notice.textContent = "";
+    send(dismiss ? "dismiss-question" : "answer-question", dismiss ? { id } : { id, answer });
+  }
+
+  get("dismiss-question").addEventListener("click", () => respondToQuestion(true));
+
   function submit() {
+    if (state?.pendingQuestion) return respondToQuestion(false);
     const value = question.value;
     if (!state || pendingMention || readingImages || (state.busy && !immediateCommand()) || (!value.trim() && !state.images?.length)) return;
     closeSkillSuggestions();
@@ -173,7 +198,7 @@
 
   function skillMention() {
     const cursor = question.selectionStart;
-    if (question.disabled || composingQuestion || cursor !== question.selectionEnd) return;
+    if (state?.pendingQuestion || question.disabled || composingQuestion || cursor !== question.selectionEnd) return;
     const before = question.value.slice(0, cursor);
     const at = !state?.busy && /(?<![a-zA-Z0-9_@])@([^\s@⟦⟧]*)$/u.exec(before);
     if (at && before.lastIndexOf("⟦") <= before.lastIndexOf("⟧")) {
@@ -219,7 +244,7 @@
   }
 
   function renderSkillTokens() {
-    const value = question.value;
+    const value = state?.pendingQuestion ? "" : question.value;
     const matches = composingQuestion ? [] : [...value.matchAll(skillMentionPattern)]
       .filter(match => match.index !== skillMenu?.start && (skillNames.has(match[1] ?? match[2])
         || (match[2] && !value.slice(0, match.index).trim() && commandNames.has(match[2]))));
@@ -737,7 +762,7 @@
   });
 
   const toolNames = {
-    list_files: "chat.tool.list_files", search_text: "chat.tool.search_text", read_file: "chat.tool.read_file",
+    list_files: "chat.tool.list_files", search_text: "chat.tool.search_text", read_file: "chat.tool.read_file", read_media: "chat.tool.read_media",
     load_skill: "chat.tool.load_skill", workspace_symbols: "chat.tool.workspace_symbols", diagnostics: "chat.tool.diagnostics",
     replace_text: "chat.tool.replace_text", create_file: "chat.tool.create_file", run_terminal: "chat.tool.run_terminal",
     ask_user: "chat.tool.ask_user", update_plan: "chat.tool.update_plan", run_subagent: "chat.tool.run_subagent",
@@ -872,6 +897,17 @@
       }
       let preview;
       if (!raw && current.status === "complete") {
+        if (current.name === "ask_user") {
+          const prompt = toolArguments(current)?.question;
+          if (typeof prompt === "string") {
+            preview = element("div", "ask-exchange", prompt);
+            if (current.output === "The user dismissed the question.") {
+              preview.append(element("strong", "", t("chat.ask.skipped")));
+            } else {
+              preview.append(element("strong", "", t("chat.ask.answer")), current.output);
+            }
+          }
+        }
         if (current.name === "read_file") preview = filePreview(current.output);
         if (current.name === "update_plan") preview = planPreview(toolArguments(current)?.steps);
         if (current.name === "replace_text" || current.name === "create_file") {
@@ -1172,7 +1208,11 @@
       item.classList.toggle("selected", selected);
       const button = element("button", "tab-label", tab.title);
       button.type = "button";
-      button.title = tab.title;
+      button.title = tab.questionId ? `${tab.title} · ${t("chat.ask.waiting")}` : tab.title;
+      if (tab.questionId) {
+        item.classList.add("waiting");
+        button.setAttribute("aria-label", button.title);
+      }
       button.setAttribute("aria-pressed", String(selected));
       button.addEventListener("click", () => send("select-tab", { id: tab.id }));
       const close = element("button", "tab-close", "×");
@@ -1187,7 +1227,9 @@
     bar.replaceChildren(...items);
     bar.querySelector(".selected")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     for (const id of Object.keys(drafts)) {
-      if (!state.tabs.some(tab => tab.id === id)) delete drafts[id];
+      const tab = state.tabs.find(tab => tab.id === id);
+      if (!tab) delete drafts[id];
+      else if (drafts[id].answer?.id !== tab.questionId) delete drafts[id].answer;
     }
     vscode.setState({ drafts });
   }
@@ -1213,6 +1255,7 @@
     if (riper) {
       label = t("chat.riper.status", { phase: t(`chat.riper.phase.${riper.phase}`), detail: riperStatusDetail(riper, memory) });
     }
+    if (state.pendingQuestion) label = "";
     const runStatus = get("agent-run-status");
     runStatus.classList.toggle("riper-status", Boolean(riper));
     runStatus.classList.toggle("running", Boolean(running));
@@ -1226,6 +1269,8 @@
 
   function render(incoming) {
     const changed = state?.conversation !== incoming.conversation;
+    const ask = incoming.pendingQuestion;
+    const askChanged = state?.pendingQuestion?.id !== ask?.id;
     const modelChanged = state?.selected !== incoming.selected;
     const wasBusy = state?.busy;
     const wasEditing = state?.editing;
@@ -1240,7 +1285,7 @@
     state = incoming;
     trace?.update(state);
     renderRunStatus();
-    if (changed || wasEditing !== state.editing || state.busy) {
+    if (changed || askChanged || wasEditing !== state.editing || state.busy) {
       pendingMention = undefined;
       question.readOnly = false;
     }
@@ -1249,27 +1294,38 @@
       draft = drafts[state.conversation] ?? {};
       notice.textContent = "";
       requestWorkspaceSkills();
-      question.value = state.editing ? draft.question ?? "" : draft.beforeEdit ?? draft.question ?? "";
     }
-    if (typeof state.draft === "string") {
+    if (changed || askChanged) {
+      submittingAnswer = undefined;
+      question.value = ask ? (draft.answer?.id === ask.id ? draft.answer.text : "")
+        : state.editing ? draft.question ?? "" : draft.beforeEdit ?? draft.question ?? "";
+      get("ask-user").hidden = !ask;
+      get("ask-text").textContent = ask?.text ?? "";
+      get("ask-text").scrollTop = 0;
+      question.setAttribute("aria-label", t(ask ? "chat.ask.answer" : "chat.composer.message"));
+      if (ask) question.setAttribute("aria-describedby", "ask-text");
+      else question.removeAttribute("aria-describedby");
+      closeSkillSuggestions();
+    }
+    if (!ask && typeof state.draft === "string") {
       if (state.editing && !wasEditing) draft.beforeEdit = question.value;
       question.value = state.draft;
       keepDraft();
       notice.textContent = "";
-    } else if (state.accepted || (!changed && wasEditing && !state.editing)) {
+    } else if (!ask && (state.accepted || (!changed && wasEditing && !state.editing))) {
       question.value = draft.beforeEdit ?? "";
       delete draft.beforeEdit;
       keepDraft();
       notice.textContent = "";
     }
-    const pending = state.pendingReferences ?? [];
+    const pending = ask ? [] : state.pendingReferences ?? [];
     const fresh = pending.filter(token => !draft.inserted?.includes(token));
     if (fresh.length) {
       question.focus();
       question.setRangeText(fresh.join(" "), question.selectionStart, question.selectionEnd, "end");
       keepDraft();
     }
-    draft.inserted = pending;
+    if (!ask) draft.inserted = pending;
     if (pending.length) {
       vscode.setState({ drafts });
       send("references-inserted", { tokens: pending });
@@ -1285,15 +1341,15 @@
     model.setAttribute("aria-label", selected ? t("chat.composer.modelLabel", { label: selected.label }) : t("chat.composer.model"));
     const hasTurns = state.turns.length > 0;
     get("empty").hidden = configured || hasTurns;
-    question.placeholder = t(hasTurns ? "chat.composer.placeholderFollowUp" : "chat.composer.placeholder");
+    question.placeholder = t(ask ? "chat.ask.placeholder" : hasTurns ? "chat.composer.placeholderFollowUp" : "chat.composer.placeholder");
     get("earlier").hidden = !state.hasEarlier;
     get("earlier").disabled = state.busy;
     renderImages(get("draft-images"), state.images, true);
     attachment.hidden = !state.attachment;
     attachment.querySelector("span").textContent = state.attachment ?? "";
     get("editing").hidden = !state.editing;
-    get("send").title = t(state.editing ? "chat.composer.resend" : "chat.composer.send");
-    get("send").setAttribute("aria-label", t(state.editing ? "chat.composer.resendLabel" : "chat.composer.sendLabel"));
+    get("send").title = t(ask ? "chat.ask.send" : state.editing ? "chat.composer.resend" : "chat.composer.send");
+    get("send").setAttribute("aria-label", t(ask ? "chat.ask.send" : state.editing ? "chat.composer.resendLabel" : "chat.composer.sendLabel"));
     for (const button of get("overflow").children) {
       button.setAttribute("aria-pressed", String(button.dataset.value === state.overflow));
       button.disabled = state.busy;
@@ -1316,12 +1372,12 @@
     requestContext();
     updateSendButton();
     get("stop").hidden = !state.busy;
-    if (state.accepted || typeof state.draft === "string"
+    if ((ask && askChanged) || state.accepted || typeof state.draft === "string"
       || (wasBusy && !state.busy && !trace?.visible && !document.activeElement?.closest(".tool, .tool-chain, .reasoning"))) question.focus();
   }
 
   window.addEventListener("message", ({ data }) => {
-    if (data.type === "chat-action" && state?.conversation === data.conversation && question.value === data.question) {
+    if (data.type === "chat-action" && !state?.pendingQuestion && state?.conversation === data.conversation && question.value === data.question) {
       question.value = "";
       keepDraft();
       closeSkillSuggestions();

@@ -6,4 +6,4 @@ Optional workspace folder name. Defaults to the active workspace folder.
 
 ## Parameter `path`
 
-Path relative to the selected workspace folder.
+Workspace-relative path or absolute local path, including outside the workspace. Use external paths only for the requested task.

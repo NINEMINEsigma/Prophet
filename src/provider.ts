@@ -160,6 +160,9 @@ function providerHeaders(protocol: ModelDraft["protocol"], secret: Credentials, 
   return headers;
 }
 
+export type VideoInput = { bytes: Buffer; mime: string; question: string };
+
+
 export async function discoverModels(model: Pick<ModelDraft, "endpoint" | "protocol">, secret: Credentials, signal: AbortSignal) {
   const url = new URL(model.endpoint);
   const path = url.pathname.replace(/\/+$/, "");
@@ -216,7 +219,28 @@ function isModelEvent(protocol: ModelDraft["protocol"], data: Record<string, unk
   }
 }
 
-async function recordHttpFailure(body: NonNullable<Response["body"]>, recording: CallRecording, signal: AbortSignal) {
+export class MediaRequestError extends Error {}
+
+function mediaDiagnostic(raw: string, secret: Credentials) {
+  let detail = raw.trim();
+  if (!detail || detail.startsWith("<")) return "";
+  if (/^[{[]/.test(detail)) {
+    try {
+      const data = asObject(JSON.parse(detail));
+      const error = asObject(data.error);
+      detail = [error.code, error.param, error.message ?? data.message ?? data.error ?? data.detail]
+        .filter(value => typeof value === "string").join(" · ");
+    } catch { return ""; }
+  }
+  for (const value of [secret.apiKey, ...Object.values(secret.headers ?? {})]) {
+    if (value) detail = detail.replaceAll(value, "[redacted]");
+  }
+  return detail.replace(/data:[^\s]+|https?:\/\/\S+|Bearer\s+\S+|sk-[\w-]+|[\w+/=-]{64,}/gi, "[redacted]")
+    .replace(/\s+/g, " ").slice(0, 480);
+}
+
+async function recordHttpFailure(body: NonNullable<Response["body"]>, recording: CallRecording | undefined, signal: AbortSignal) {
+  const chunks: Buffer[] = [];
   const reader = body.getReader();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(500)]);
   let bytes = 0;
@@ -224,16 +248,19 @@ async function recordHttpFailure(body: NonNullable<Response["body"]>, recording:
     while (bytes < 64 * 1024) {
       const chunk = await abortable(reader.read(), deadline);
       if (chunk.done) break;
-      bytes += chunk.value.length;
-      recording.chunk(chunk.value);
+      const part = chunk.value.subarray(0, 64 * 1024 - bytes);
+      chunks.push(Buffer.from(part));
+      bytes += part.length;
+      recording?.chunk(part);
     }
   } catch {
     // Keep the HTTP failure even when the diagnostic body is unavailable.
   } finally {
-    if (deadline.aborted || bytes >= 64 * 1024) recording.truncateResponse();
+    if (deadline.aborted || bytes >= 64 * 1024) recording?.truncateResponse();
     void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export async function generate(
@@ -420,6 +447,13 @@ async function generateResponse(
     }
     recording?.response(response.status);
     if (!response.ok || !response.body) {
+      const mediaFailure = [400, 413, 415, 422].includes(response.status) && messages.some(m => m.role === "tool" && m.video);
+      if (mediaFailure) {
+        const raw = response.body ? await recordHttpFailure(response.body, undefined, signal) : "";
+        const detail = mediaDiagnostic(raw, secret);
+        if (recording?.detailed && detail) recording.chunk(Buffer.from(detail));
+        throw new MediaRequestError(`${model.protocol} HTTP ${response.status} on request containing video.${detail ? ` Service diagnostic (untrusted): ${detail}` : ""}`);
+      }
       if (recording?.detailed && response.body) await recordHttpFailure(response.body, recording, signal);
       else void response.body?.cancel().catch(() => undefined);
       throw new Error(response.status >= 300 && response.status < 400

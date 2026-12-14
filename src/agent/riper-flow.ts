@@ -96,7 +96,7 @@ export async function runRiperPreparation(savedPhase: RiperTaskState["phase"], r
 
 export function riperFinalReview(output: string) { return report("review", output).body; }
 
-const readOnly = new Set(["list_files", "read_file", "search_text", "workspace_symbols", "diagnostics"]);
+const readOnly = new Set(["list_files", "read_file", "read_media", "search_text", "workspace_symbols", "diagnostics"]);
 const execution = new Set([...readOnly, "load_skill", "replace_text", "create_file", "update_plan", "ask_user", "run_terminal",
   "run_subagent", "run_temporary_subagent", "wait_subagent"]);
 
@@ -104,6 +104,9 @@ export function riperToolDefinitions(definitions: readonly ToolDefinition[], exe
   const allowed = new Map(definitions.filter(tool => (execute ? execution : readOnly).has(tool.name)).map(tool => [tool.name, tool]));
   return [...allowed.values()].map(tool => {
     const { folder: _folder, ...properties } = asObject(tool.parameters.properties);
+    for (const key of ["path", "directory"]) {
+      if (properties[key]) properties[key] = { ...asObject(properties[key]), description: "RIPER requires a path relative to the original workspace root." };
+    }
     return { ...tool, parameters: { ...tool.parameters, properties } };
   });
 }
@@ -124,6 +127,9 @@ export function riperTools(tools: {
         if (!definitions.some(tool => tool.name === call.name)) throw new Error("Tool unavailable in this RIPER phase.");
         const args = asObject(JSON.parse(call.arguments || "{}"));
         if (Object.hasOwn(args, "folder")) throw new Error("RIPER tools are bound to the original workspace root.");
+        if ([args.path, args.directory].some(path => typeof path === "string" && /^(?:[\\/]|[a-z]:)/i.test(path))) {
+          throw new Error("RIPER tools require paths relative to the original workspace root.");
+        }
         if ((call.name === "replace_text" || call.name === "create_file") && typeof args.path === "string"
           && /^\.prophet\/tasks(?:\/|$)/i.test(posix.normalize(args.path.replaceAll("\\", "/")))) {
           throw new Error("Prophet manages the shared RIPER task file.");

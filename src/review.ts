@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import * as vscode from "vscode";
-import { inFolder } from "./agent/tools";
+import { canReviewExternal, checkExternal, inFolder } from "./agent/tools";
 import { t } from "./i18n";
 import { reviewDiff } from "./review-diff";
 import { ReviewEditor } from "./review-editor";
@@ -20,6 +20,17 @@ type LineChange = {
 
 function key(uri: vscode.Uri) {
   return process.platform === "win32" && uri.scheme === "file" ? uri.toString().toLowerCase() : uri.toString();
+}
+
+function reviewable(uri: vscode.Uri) {
+  return vscode.workspace.isTrusted && (vscode.workspace.getWorkspaceFolder(uri) || canReviewExternal(uri));
+}
+
+// Entries survive restarts and renames. Recheck the current filesystem before opening or undoing.
+async function checkReviewPath(uri: vscode.Uri) {
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  if (folder) await inFolder(folder, uri);
+  else await checkExternal(uri);
 }
 
 function snapshot(uri: vscode.Uri) {
@@ -123,7 +134,7 @@ export class ChangeReview implements vscode.Disposable {
         const entry = this.entries.get(key(oldUri));
         if (!entry) return;
         this.update(oldUri);
-        if (!vscode.workspace.getWorkspaceFolder(newUri)) return;
+        if (!reviewable(newUri)) return;
         const { state } = entry;
         this.update(newUri, state.created ? createdFile(state.text, true) : state);
       })),
@@ -158,7 +169,8 @@ export class ChangeReview implements vscode.Disposable {
   }
 
   private entry(uri: vscode.Uri) {
-    if (vscode.workspace.isTrusted && vscode.workspace.getWorkspaceFolder(uri)) return this.entries.get(key(uri));
+    const entry = this.entries.get(key(uri));
+    if (entry && reviewable(uri)) return entry;
   }
 
   private diff(state: ReviewState) {
@@ -217,7 +229,7 @@ export class ChangeReview implements vscode.Disposable {
   async openPending(id: string | vscode.Uri) {
     const uri = typeof id === "string" ? this.entries.get(id)?.uri : id;
     if (!(uri instanceof vscode.Uri) || !this.entry(uri)) return;
-    await inFolder(vscode.workspace.getWorkspaceFolder(uri)!, uri);
+    await checkReviewPath(uri);
     const document = await vscode.workspace.openTextDocument(uri);
     if (this.sync(document)) await this.editor.show(document, false);
   }
@@ -326,8 +338,7 @@ export class ChangeReview implements vscode.Disposable {
 
   private async openDiff(uri: vscode.Uri) {
     if (!(uri instanceof vscode.Uri) || !this.entry(uri)) return;
-    const folder = vscode.workspace.getWorkspaceFolder(uri)!;
-    await inFolder(folder, uri);
+    await checkReviewPath(uri);
     const document = await vscode.workspace.openTextDocument(uri);
     const entry = this.sync(document);
     if (!entry) return;
@@ -419,7 +430,7 @@ export class ChangeReview implements vscode.Disposable {
       this.update(uri);
       return;
     }
-    await inFolder(vscode.workspace.getWorkspaceFolder(uri)!, uri);
+    await checkReviewPath(uri);
     const document = await vscode.workspace.openTextDocument(uri);
     if (this.mutations.has(key(uri))) throw new Error("Wait for the current Prophet edit to finish.");
     const entry = this.sync(document);

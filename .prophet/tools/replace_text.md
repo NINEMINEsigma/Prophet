@@ -1,4 +1,4 @@
-Replace one exact, unique excerpt in a workspace file using the editor. Read it first and include enough context to identify the match.
+Replace one exact, unique excerpt in a file using the editor. Read it first and include enough context to identify the match.
 
 ## Parameter `folder`
 
@@ -6,7 +6,7 @@ Optional workspace folder name. Defaults to the active workspace folder.
 
 ## Parameter `path`
 
-Path relative to the selected workspace folder.
+Workspace-relative path or absolute local path, including outside the workspace. Use external paths only for the requested task.
 
 ## Parameter `old_text`
 

@@ -4,6 +4,7 @@ import * as vscode from "vscode";
 import { asObject } from "../models";
 import type { ToolCall, ToolDefinition } from "../provider-tools";
 import type { ChangeReview } from "../review";
+import { isReviewExemptMemoryFile } from "./memory-tools";
 import type { ToolExecution } from "./run";
 import { runTerminal } from "./terminal";
 import type { WorkspaceSkill } from "./workspace-skills";
@@ -201,6 +202,7 @@ export class WorkspaceTools {
     const path = required(args, "path");
     const uri = uriFor(folder, path);
     await inFolder(folder, uri, create);
+    const review = await isReviewExemptMemoryFile(folder, uri, relativePath(folder, uri), create) ? undefined : this.review;
     const change = new vscode.WorkspaceEdit();
     if (create) {
       const content = required(args, "content", true);
@@ -209,9 +211,9 @@ export class WorkspaceTools {
       this.signal.throwIfAborted();
       if (!await vscode.workspace.applyEdit(change)) throw new Error("VS Code could not create the file. It may already exist.");
       const document = await vscode.workspace.openTextDocument(uri);
-      this.review.created(document, content);
+      review?.created(document, content);
       const saved = await document.save();
-      this.review.reveal(document, 0);
+      review?.reveal(document, 0);
       return { text: `Created ${path}.${saved ? "" : " The new editor buffer is unsaved."}` };
     }
 
@@ -234,10 +236,11 @@ export class WorkspaceTools {
     const after = firstLine.text.slice(0, position.character) + applied + lastLine.text.slice(end.character);
     change.replace(uri, new vscode.Range(position, end), applied);
     this.signal.throwIfAborted();
-    const edited = await this.review.replace(document, index, index + excerpt.length, applied, () => vscode.workspace.applyEdit(change));
+    const apply = () => vscode.workspace.applyEdit(change);
+    const edited = review ? await review.replace(document, index, index + excerpt.length, applied, apply) : await apply();
     if (!edited) throw new Error("VS Code rejected the edit. Read the file again before retrying.");
     const saved = !wasDirty && await document.save();
-    this.review.reveal(document, position.line);
+    review?.reveal(document, position.line);
     return {
       text: `Edited ${path}:${position.line + 1}.${saved ? "" : " This editor buffer has unsaved changes."}`,
       edit: { startLine: position.line + 1, before: before.split(/\r\n|\r|\n/), after: after.split(/\r\n|\r|\n/) },

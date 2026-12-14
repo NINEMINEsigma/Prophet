@@ -51,6 +51,18 @@ async function checkPath(folder: vscode.WorkspaceFolder, parts: string[], creati
   return uri;
 }
 
+export async function isReviewExemptMemoryFile(folder: vscode.WorkspaceFolder, uri: vscode.Uri,
+  path: string | undefined, creating: boolean) {
+  if (!path?.startsWith(".prophet/memory/")) return false;
+  try {
+    const checked = await checkPath(folder, memoryPath(path), creating);
+    return checked.toString() === uri.toString();
+  } catch {
+    // An invalid or unverifiable target still requires ordinary workspace review.
+    return false;
+  }
+}
+
 export function memoryFileUri(folder: vscode.WorkspaceFolder, path: unknown) {
   return checkPath(folder, memoryPath(path), false);
 }

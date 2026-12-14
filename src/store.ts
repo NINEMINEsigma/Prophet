@@ -93,8 +93,32 @@ export interface Attachment {
   references?: ChatReference[];
 }
 
+// RIPER preparation can alternate between planning and review within one reply.
+function chatPhases(trace?: AgentTrace) {
+  const phases: { at: number; phase: RiperPhase }[] = [];
+  if (trace?.riperIsolated) {
+    const roles = Object.keys(riperRoles) as RiperRole[];
+    trace.timeline?.forEach((part, at) => {
+      if (part.kind !== "subagent") return;
+      const child = trace.subagents?.[part.index];
+      const phase = roles.find(role => riperRoles[role] === child?.name);
+      if (phase) phases.push({ at, phase });
+    });
+    if (!phases.length) {
+      for (const request of trace.requests ?? []) {
+        const phase = request.riperPhase ?? roles.find(role => riperRoles[role] === request.subagent);
+        if (phase && phases.at(-1)?.phase !== phase) phases.push({ at: request.at, phase });
+      }
+    }
+  } else if (trace?.requests?.some(request => request.riperPhase === "execute")) {
+    phases.push({ at: 0, phase: "execute" });
+  }
+  return phases.length ? phases : undefined;
+}
+
 export interface Turn {
   id: string;
+  phases?: ReturnType<typeof chatPhases>;
   question: string;
   attachment?: Attachment;
   activity?: ToolActivity[];
@@ -334,6 +358,7 @@ export class Store {
       const trace = decodeAgent(agent);
       return {
         ...(row as unknown as Turn),
+        phases: chatPhases(trace),
         attachment: decodeAttachment(row.attachment), activity: turnActivity(trace), timeline: replyTimeline(trace, String(row.answer)),
         error: row.error === null ? undefined : String(row.error),
         ...(hasCalls ? { hasCalls: true } : {}),

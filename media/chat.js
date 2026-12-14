@@ -963,6 +963,25 @@
   }
 
   function renderTimeline(list, timeline, activity, running, status) {
+    if (!list.phases) return renderParts(list, timeline, activity, running, status);
+    // Split before filtering hidden subagent events: offsets refer to the raw timeline.
+    list.phases.forEach(({ at, phase }, index) => {
+      const next = list.phases[index + 1];
+      let group = list.groups[index];
+      if (!group) {
+        const section = element("section", "riper-section");
+        section.dataset.phase = phase;
+        const title = element("div", "riper-divider", `RIPER · ${t(`chat.riper.phase.${phase}`)}`);
+        const node = element("div", "reply-timeline");
+        section.append(title, node);
+        list.node.append(section);
+        group = list.groups[index] = { node, entries: [] };
+      }
+      renderParts(group, timeline.slice(index ? at : 0, next?.at), activity, running && !next, next ? undefined : status);
+    });
+  }
+
+  function renderParts(list, timeline, activity, running, status) {
     timeline = chatTimeline(timeline);
     const fold = foldableToolChain(timeline, running, status);
     if (fold && !list.chain) {
@@ -1117,11 +1136,14 @@
         copy.addEventListener("click", () => send("copy", { id: turn.id }));
         meta.append(copy);
       }
+      // The initial state can arrive before the first model request is recorded.
+      const phases = turn.phases ?? (running && state.riper?.running ? [{ at: 0, phase: state.riper.phase }] : undefined);
       let list = toolLists.get(turn.id);
-      if (!list) {
-        list = { node: element("div", "reply-timeline"), entries: [] };
+      if (!list || list.phases?.[0].phase !== phases?.[0].phase) {
+        list = { node: element("div", "reply-timeline"), entries: [], groups: [] };
         toolLists.set(turn.id, list);
       }
+      list.phases = phases;
       const activity = turn.activity ?? [];
       const timeline = turn.timeline ?? [...activity.map((_, index) => ({ kind: "tool", index })), { kind: "text", text: turn.answer }];
       renderTimeline(list, timeline, activity, running, turn.status);
@@ -1252,7 +1274,7 @@
       vscode.setState({ drafts });
       send("references-inserted", { tokens: pending });
     }
-    if (changed || headChanged || wasBusy !== state.busy || wasEditing !== state.editing || state.accepted
+    if (changed || headChanged || (state.riper && contextChanged) || wasBusy !== state.busy || wasEditing !== state.editing || state.accepted
       || typeof state.draft === "string" || state.turns.length !== previousTurns?.length
       || state.turns.some((turn, index) => turn.id !== previousTurns[index]?.id || turn.status !== previousTurns[index].status)) renderTurns();
     if (changed) scroller.scrollTop = scroller.scrollHeight;

@@ -559,6 +559,34 @@ main {
 .selection summary:hover, .tool summary:hover { background: var(--hover); color: var(--foreground); }
 .selection .code { margin-top: 4px; border-radius: 5px; background: var(--code-surface); }
 .reply-timeline > * + * { margin-block-start: 8px; }
+
+.riper-section {
+  --phase: var(--accent);
+  margin-inline: -8px;
+  padding: 7px 8px;
+  background: color-mix(in srgb, var(--phase) 10%, var(--background));
+  border-inline-start: 2px solid var(--vscode-contrastBorder, var(--phase));
+  border-radius: 2px 6px 6px 2px;
+}
+.riper-section[data-phase="research"] { --phase: #4798e8; }
+.riper-section[data-phase="plan"] { --phase: #a582ed; }
+.riper-section[data-phase="plan-review"] { --phase: #dc9a30; }
+.riper-section[data-phase="execute"] { --phase: #28ad89; }
+.riper-section[data-phase="review"] { --phase: #dc7398; }
+.riper-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.92em;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.riper-divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--phase) 55%, transparent));
+}
+.riper-section > .reply-timeline:not(:empty) { margin-top: 6px; }
 .reasoning {
   min-width: 0;
   margin-block-end: 8px;

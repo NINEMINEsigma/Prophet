@@ -38,16 +38,23 @@ const UsageView = (() => {
 
   function totals(rows) {
     let requests = 0;
-    let completed = 0;
+    const rates = ["chat", "inline"].map(kind => ({ kind, requests: 0, completed: 0 }));
     let tokens;
     for (const row of rows) {
       requests += row.requests;
-      completed += row.completed;
+      const feature = rates.find(item => item.kind === row.kind);
+      if (feature) {
+        feature.requests += row.requests;
+        feature.completed += row.completed;
+      }
       for (const value of [row.input, row.output]) {
         if (value != null) tokens = (tokens ?? 0) + value;
       }
     }
-    return { requests, completed, tokens };
+    for (const feature of rates) {
+      feature.rate = feature.requests ? feature.completed / feature.requests : undefined;
+    }
+    return { requests, rates, tokens };
   }
 
   // Lieflat Charts F5, Tick Rows. The tick interval expands with the recorded request count.
@@ -115,8 +122,7 @@ const UsageView = (() => {
   // Lieflat Charts L15, Ballot Tally. Each feature has its own 0–100% rail.
   function completionChart(rows, labels) {
     const values = rows.map(row => ({
-      name: labels[row.kind] ?? row.kind, requests: row.requests, completed: row.completed,
-      rate: row.requests ? row.completed / row.requests : undefined,
+      ...row, name: labels[row.kind] ?? row.kind,
     }));
     const height = Math.max(108, values.length * 44 + 20);
     const svg = chart(list(values.map(({ name, rate }) => t("settings.usage.aria.rate",
@@ -300,10 +306,14 @@ const UsageView = (() => {
         byKind.set(row.kind, group);
       }
       const groups = [...byKind.values()];
-      const { requests, completed, tokens } = totals(rows);
+      const { requests, rates, tokens } = totals(rows);
       this.get("usage-requests").textContent = count(requests);
-      this.get("usage-completion").textContent = requests ? percent.format(completed / requests) : "—";
-      this.get("usage-completed").textContent = t("settings.usage.completed", { count: count(completed) });
+      for (const feature of rates) {
+        this.get(`usage-${feature.kind}-rate`).textContent = feature.rate === undefined ? "—" : percent.format(feature.rate);
+        this.get(`usage-${feature.kind}-completed`).textContent = t("settings.usage.completed", {
+          completed: count(feature.completed), requests: count(feature.requests),
+        });
+      }
       this.get("usage-tokens").textContent = count(tokens);
       const requestUnit = axisUnit(Math.max(0, ...groups.map(group => group.requests)), 42);
       const tokenUnit = axisUnit(Math.max(0, ...groups.map(group => (group.input ?? 0) + (group.output ?? 0))), 25);
@@ -338,11 +348,12 @@ const UsageView = (() => {
       for (const [name, rows] of models) {
         const section = element("details", undefined, "usage-model-detail");
         const summary = element("summary");
-        const { requests, completed, tokens } = totals(rows);
+        const { requests, rates, tokens } = totals(rows);
         const facts = element("span", undefined, "usage-model-metrics");
         facts.append(element("span", t("settings.usage.model.requests", { count: count(requests) })),
-          element("span", requests ? t("settings.usage.model.rate", { rate: percent.format(completed / requests) })
-            : t("settings.usage.model.noRate")),
+          ...rates.map(({ kind, rate }) => element("span", t("settings.usage.model.rate", {
+            name: t(`settings.usage.rate.${kind}`), rate: rate === undefined ? "—" : percent.format(rate),
+          }))),
           element("span", tokens == null ? t("settings.usage.model.noTokens") : `${count(tokens)} Token`));
         summary.append(element("strong", name), facts);
         const body = element("div", undefined, "usage-model-body");
@@ -355,7 +366,7 @@ const UsageView = (() => {
           if (charts.firstElementChild) return;
           const hasDuration = rows.some(row => row.avgDuration != null);
           charts.append(
-            detailFigure(t("settings.usage.rateChart"), t("settings.usage.rateChart.unit"), completionChart(rows, this.labels)),
+            detailFigure(t("settings.usage.rateChart"), t("settings.usage.rateChart.unit"), completionChart(rates, this.labels)),
             detailFigure(t("settings.usage.latencyChart"),
               hasDuration ? t("settings.usage.latencyChart.unit", { duration: duration(durationUnit) }) : "",
               hasDuration ? latencyChart(rows, this.labels, maxDuration, durationUnit)

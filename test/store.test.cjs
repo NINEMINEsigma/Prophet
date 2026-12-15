@@ -58,7 +58,7 @@ test("chat history, preferences, checkpoints and usage survive restart and backu
   }
 });
 
-test("discard removes only a completed unchanged memory head and preserves usage", () => {
+test("discard removes only a completed unchanged memory review and preserves usage", () => {
   const store = new Store(":memory:");
   const unchanged = "PROPHET_MEMORY_UNCHANGED";
   const trace = { input: "Review", messages: [], activity: [] };
@@ -176,11 +176,21 @@ test("discard leaves changed memory and later conversation turns intact", () => 
     const second = begin();
     store.checkpoint(second, "Also done", {}, 1, "complete");
     const unchanged = begin(second);
-    store.checkpoint(unchanged, "PROPHET_MEMORY_UNCHANGED", {}, 1, "complete");
     const later = begin();
-    assert.equal(store.discardMemoryTurn("session", unchanged, second), false);
+    store.recordModelCall("chat", { id: "background" }, { response: "detail" }, unchanged);
+    store.recordModelCall("chat", { id: "foreground" }, undefined, later);
+    assert.equal(store.checkpoint(unchanged, "PROPHET_MEMORY_UNCHANGED", { output: 3 }, 1, "complete"), true);
+    const usage = store.usage();
+    assert.equal(store.discardMemoryTurn("session", unchanged, second), true);
+    assert.deepEqual(store.usage(), usage);
     assert.deepEqual(store.turns("session").map(turn => turn.id), [source, second, later]);
-    assert.equal(store.turnTrace("session", second).memoryBranches[0].outcome, "retained");
+    assert.equal(store.headTurnId("session"), later);
+    assert.equal(store.turnTrace("session", second).memoryBranches[0].outcome, "unchanged");
+    assert.equal(store.turnTrace("session", source).memoryBranches[0].id, changed);
+    assert.equal(store.modelCall("background"), undefined);
+    assert.equal(store.modelCall("background", "session").payload.response, "detail");
+    assert.ok(store.modelCall("foreground", "session"));
+    assert.equal(store.checkpoint(later, "Still running", {}, 1, "complete"), true);
   } finally {
     store.close();
   }
@@ -313,6 +323,88 @@ test("v5 archived reviews keep their answer without inventing messages", () => {
   }
 });
 
+test("a queued review sees only its parent prefix and can overlap foreground checkpoints", () => {
+  const store = new Store(":memory:");
+  const begin = (input, system, memorySource) => store.beginTurn("ws", "chat", input, undefined, model, {
+    memorySource, trace: { input, messages: [], activity: [] },
+    sessionInput: { system, skill_catalog: null, subagents: null },
+  });
+  try {
+    const parent = begin("Source", "Original");
+    store.checkpoint(parent.id, "Done", {}, 1, "complete");
+    const later = begin("Later", "Later system");
+    store.checkpoint(later.id, "Later answer", {}, 1, "complete");
+    const failed = begin("Failure", "Later system");
+    store.checkpoint(failed.id, "Failed", {}, 1, "failed");
+    const active = begin("Active", "Later system");
+    const review = begin("Review", "Original", parent.id);
+    assert.deepEqual(review.history.map(m => m.content), ["Source", "Done"]);
+    assert.deepEqual(review.inputContext ?? [], []);
+    assert.deepEqual(review.trace.sessionInput.system, { from: parent.id });
+    const [{ record }] = store.turnTrace("chat", parent.id).memoryBranches;
+    assert.equal(record.sequence, 1);
+    assert.deepEqual(record.changes, []);
+    assert.equal(store.headTurnId("chat"), active.id);
+    assert.equal(store.checkpoint(active.id, "Active answer", {}, 1, "complete"), true);
+    const next = begin("Next", "Original");
+    assert.deepEqual(next.trace.sessionInput.system, { content: "Original", changed: true });
+    assert.equal(store.checkpoint(review.id, "PROPHET_MEMORY_UNCHANGED", {}, 1, "complete"), true);
+    assert.equal(store.discardMemoryTurn("chat", review.id, parent.id), true);
+    assert.equal(store.turnTrace("chat", next.id).changes[0].content, "Original");
+    assert.equal(store.checkpoint(next.id, "Next answer", {}, 1, "complete"), true);
+  } finally {
+    store.close();
+  }
+});
+
+test("review sources must be completed visible turns in the same workspace and conversation", () => {
+  const store = new Store(":memory:");
+  const begin = (memorySource, ws = "ws", chat = "chat") =>
+    store.beginTurn(ws, chat, "Input", undefined, model, { memorySource }).id;
+  try {
+    const failed = begin();
+    assert.throws(() => begin(failed));
+    assert.equal(store.checkpoint(failed, "Error", {}, 1, "failed"), true);
+    assert.throws(() => begin(failed));
+    const parent = begin();
+    store.checkpoint(parent, "Answer", {}, 1, "complete");
+    assert.throws(() => begin(parent, "other"));
+    assert.throws(() => begin(parent, "ws", "other"));
+    const hidden = begin(parent);
+    store.checkpoint(hidden, "Updated", {}, 1, "complete");
+    assert.throws(() => begin(hidden));
+    store.deleteConversation("ws", "chat");
+    assert.throws(() => begin(parent));
+    assert.deepEqual(store.conversations("ws"), []);
+  } finally {
+    store.close();
+  }
+});
+
+test("editing keeps delayed reviews of earlier parents and rewinding removes their own branches", () => {
+  const store = new Store(":memory:");
+  const begin = options => store.beginTurn("ws", "chat", "Input", undefined, model, options).id;
+  try {
+    const parent = begin();
+    store.checkpoint(parent, "First", {}, 1, "complete");
+    const later = begin();
+    store.checkpoint(later, "Second", {}, 1, "complete");
+    const guard = store.turnPage("chat", 1).physicalHead;
+    const kept = begin({ memorySource: parent });
+    const removed = begin({ memorySource: later });
+    const edited = begin({ replace: { id: later, head: guard } });
+    assert.equal(store.checkpoint(removed, "Late", {}, 1, "complete"), false);
+    assert.throws(() => begin({ memorySource: later }));
+    assert.equal(store.checkpoint(kept, "Saved", {}, 1, "complete"), true);
+    assert.equal(store.turnTrace("chat", parent).memoryBranches[0].id, kept);
+    store.rewind("ws", "chat", { id: parent, head: edited });
+    assert.equal(store.answer("chat", kept), undefined);
+    assert.equal(store.headTurnId("chat"), undefined);
+  } finally {
+    store.close();
+  }
+});
+
 test("reviews keep their source history without entering visible pages, assembly or subsequent history", () => {
   const store = new Store(":memory:");
   const begin = (input, system, options) => store.beginTurn("ws", "chat", input, undefined, model, {
@@ -325,14 +417,15 @@ test("reviews keep their source history without entering visible pages, assembly
     store.checkpoint(parent.id, "Two", {}, 1, "complete");
     const review = begin("Review", "System", { memorySource: parent.id });
     assert.deepEqual(review.history.map(m => m.content), ["Earlier", "One", "Task", "Two"]);
-    assert.equal(store.headTurnId("chat"), review.id);
+    assert.equal(store.headTurnId("chat"), parent.id);
+    assert.equal(store.turnPage("chat", 1).physicalHead, parent.id);
     const [{ record, ...branch }] = store.turnTrace("chat", parent.id).memoryBranches;
     assert.deepEqual(record.changes, []);
     assert.deepEqual(branch, { id: review.id, status: "running",
       request: "Review", answer: "", modelLabel: model.label, outcome: "retained" });
     assert.deepEqual(store.turns("chat", 1).map(t => t.id), [parent.id]);
     assert.throws(() => store.rewind("ws", "chat", { id: review.id, head: review.id }), /another window/);
-    assert.throws(() => store.rewind("ws", "chat", { id: parent.id, head: parent.id }), /another window/);
+    assert.throws(() => store.rewind("ws", "chat", { id: parent.id, head: review.id }), /another window/);
     store.checkpoint(review.id, "Partial", {}, 1, "failed", "Unavailable");
     assert.equal(store.turnTrace("chat", parent.id).memoryBranches[0].error, "Unavailable");
     const next = begin("Next", "New system");
@@ -347,7 +440,7 @@ test("reviews keep their source history without entering visible pages, assembly
     assert.equal(trace.sequence, 3);
     assert.deepEqual(trace.changes, [{ sequence: 3, source: "system", content: "New system", kind: "updated" }]);
     store.rewind("ws", "chat", { id: next.id, head: next.id });
-    const edit = begin("Edited", "System", { replace: { id: parent.id, head: review.id } });
+    const edit = begin("Edited", "System", { replace: { id: parent.id, head: parent.id } });
     assert.deepEqual(store.turns("chat").map(t => t.id), [first.id, edit.id]);
     assert.deepEqual(edit.history.map(m => m.content), ["Earlier", "One"]);
   } finally {

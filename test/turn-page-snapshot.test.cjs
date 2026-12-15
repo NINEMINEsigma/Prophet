@@ -31,7 +31,7 @@ test("a page retains its visible count and physical head when another store appe
     }, { times: 1 });
     const page = reader.turnPage("chat", 1);
     assert.deepEqual(page.turns.map(turn => turn.id), [parent]);
-    assert.equal(page.physicalHead, review);
+    assert.equal(page.physicalHead, parent); // Background reviews do not advance the edit guard.
     assert.equal(page.count, 1);
     assert.throws(() => reader.rewind("ws", "chat", { id: parent, head: page.physicalHead }), /another window/);
 

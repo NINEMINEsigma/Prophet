@@ -77,8 +77,8 @@ function fixture() {
     trace.update({ conversation: "chat", activeTurn, turns: ids.map(id => ({ id, status: "complete", modelLabel: "Fixture" })) });
     flush();
   };
-  const record = (id, sequence, changes = [], memoryBranches = [], fields = {}) => {
-    trace.receive({ type: "trace-turn", conversation: "chat", id, record: {
+  const record = (id, sequence, changes = [], memoryBranches = [], fields = {}, activeReview) => {
+    trace.receive({ type: "trace-turn", conversation: "chat", id, activeReview, record: {
       sequence, changes, memoryBranches, status: "complete", question: `Q-${id}`, inputContext: [], requests: [{ round: 1, at: 0, purpose: "reply" }],
       calls: [], activity: [], timeline: [{ kind: "text", text: `A-${id}` }], ...fields,
     } });
@@ -159,17 +159,19 @@ test("a hidden review invalidates only its parent and its system branch expands 
   flush();
   record("older", 1);
   record("parent", 2);
-  update(ids, "review");
+  update(ids, "foreground");
   const invalidate = () => trace.receive({ type: "trace-update", conversation: "chat", turn: "parent" });
   invalidate();
   invalidate();
   flush();
   const branch = { id: "review", modelLabel: "Memory model", request: "Injected instructions", answer: "", status: "running", outcome: "retained" };
-  record("parent", 2, [], [branch]);
+  record("parent", 2, [], [branch], {}, "review");
   assert.match(labels(list).at(-1), /status\.running/);
   assert.doesNotMatch(labels(list).at(-1), /memory\.(retained|unchanged)/);
-  get("view-chat").click();
   update(ids);
+  assert.match(labels(list).at(-1), /status\.running/);
+  get("view-chat").click();
+  invalidate(); // Final checkpoint, independent of foreground state.
   update(ids);
   assert.deepEqual(sent.map(message => message.id), [...ids, "parent"]);
   get("view-trace").click();

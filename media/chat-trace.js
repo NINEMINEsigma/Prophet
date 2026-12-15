@@ -112,7 +112,6 @@
         const entry = entries.get(id);
         if (entry.needRecord && !entry.pending) {
           entry.pending = entry.status;
-          entry.pendingActive = state.activeTurn;
           entry.needRecord = false;
           send("trace-turn", { id });
         }
@@ -410,7 +409,7 @@
       const items = recordItems(entry);
       assignLines(items);
       for (const branch of entry.record.memoryBranches ?? []) {
-        const status = branch.status === "running" && branch.id !== state.activeTurn ? "interrupted" : branch.status;
+        const status = branch.status === "running" && branch.id !== entry.activeReview ? "interrupted" : branch.status;
         const child = { record: branch.record, model: branch.modelLabel, status };
         const events = branch.record ? recordItems(child, branch) : archivedItems(child, branch);
         assignLines(events, branch);
@@ -679,8 +678,6 @@
         graph.scrollTop = 0;
         graph.scrollLeft = 0;
       }
-      const departed = state?.conversation === incoming.conversation && state.activeTurn !== incoming.activeTurn
-        ? state.activeTurn : undefined;
       state = incoming;
       const ids = new Set();
       for (const turn of state.turns) {
@@ -695,12 +692,6 @@
           entry.status = status;
           entry.needRecord = true;
           entry.liveActivity = entry.liveTimeline = undefined;
-        }
-        // A review finishes without changing its parent turn's own status.
-        if (departed && (entry.review === departed || entry.record?.memoryBranches?.some(
-          branch => branch.id === departed && branch.status === "running"))) {
-          entry.needRecord = true;
-          entry.review = undefined;
         }
         entry.model = turn.modelLabel;
       }
@@ -730,7 +721,6 @@
       if (data.type === "trace-update") {
         const entry = entries.get(data.turn);
         if (!entry) return;
-        if (state.activeTurn && !entries.has(state.activeTurn)) entry.review = state.activeTurn;
         entry.needRecord = true;
       } else if (data.type === "trace-turn") {
         const entry = entries.get(data.id);
@@ -741,9 +731,8 @@
           if (data.record) {
             entry.record = data.record;
             entry.redraw = true;
-            const review = data.record.memoryBranches?.find(branch => branch.id === entry.pendingActive);
-            if (review && review.status !== "running") entry.review = undefined;
-            if (review?.status === "running" && entry.pendingActive !== state.activeTurn) entry.needRecord = true;
+            // Review liveness belongs to this snapshot, independent of the foreground turn.
+            entry.activeReview = data.activeReview;
           }
         }
         entry.pending = undefined;

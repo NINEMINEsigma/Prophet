@@ -1248,10 +1248,10 @@
   }
 
   function renderRunStatus() {
-    const { busy, riper, runPhase } = state;
-    const memory = busy && runPhase === "memory";
-    const running = riper ? riper.running || (riper.phase === "execute" && memory) : busy;
-    let label = busy ? t(memory ? "chat.status.memoryReview" : "chat.status.agentRunning") : "";
+    const { busy, riper, reviewingMemory } = state;
+    const memory = !busy && reviewingMemory;
+    const running = riper ? riper.running || (riper.phase === "execute" && memory) : busy || memory;
+    let label = busy ? t("chat.status.agentRunning") : memory ? t("chat.status.memoryReview") : "";
     if (riper) {
       label = t("chat.riper.status", { phase: t(`chat.riper.phase.${riper.phase}`), detail: riperStatusDetail(riper, memory) });
     }

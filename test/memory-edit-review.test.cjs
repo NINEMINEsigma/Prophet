@@ -35,7 +35,7 @@ const call = (tools, name, args) => tools.run({ id: "edit", name, arguments: JSO
 const create = (tools, path) => call(tools, "create_file", { path, content: "old" });
 const replace = (tools, path, args = {}) => call(tools, "replace_text", { path, old_text: "old", new_text: "new", ...args });
 
-function fixture() {
+function fixture(onMemoryEdit) {
   const events = [];
   const entries = new Map();
   const docs = new Map();
@@ -76,9 +76,26 @@ function fixture() {
     replace(doc, start, end, text, apply) { events.push(["replace", doc.uri.path]); return apply(); },
     reveal(doc) { events.push(["reveal", doc.uri.path]); },
   };
-  const tools = new WorkspaceTools(folder, new AbortController().signal, review, workspaceToolDefinitions);
+  const tools = new WorkspaceTools(folder, new AbortController().signal, review, workspaceToolDefinitions,
+    [], undefined, undefined, undefined, undefined, onMemoryEdit);
   return { tools, memory: memoryTools(tools, folder), workspace, events, docs, entries, seed };
 }
+
+test("only applied memory changes notify the turn to skip automatic review", async () => {
+  let changes = 0;
+  const { tools, seed } = fixture(() => changes++);
+  seed(profile, "old");
+  await create(tools, "app.ts");
+  assert.equal((await replace(tools, profile, { old_text: "missing" })).error, true);
+  await replace(tools, profile, { new_text: "old" });
+  assert.equal(changes, 0);
+  await replace(tools, profile);
+  assert.equal(changes, 1);
+  const detail = ".prophet/memory/topics/details/note.md";
+  seed(detail);
+  await create(tools, detail);
+  assert.equal(changes, 2);
+});
 
 test("memory updates and direct edits create, save and repeatedly replace regional files without review", async () => {
   const { tools, memory, events, docs, seed } = fixture();

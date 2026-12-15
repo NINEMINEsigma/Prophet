@@ -214,7 +214,8 @@ export class WorkspaceTools {
     private readonly skills: readonly WorkspaceSkill[] = [], private readonly autoApproveTerminal = () => false,
     private readonly delegate?: (request: SubagentDelegation, taskId?: string) => Promise<ToolExecution>,
     private readonly onBackgroundResult?: (taskIds: string[]) => void,
-    private readonly askUser?: (question: string) => Promise<string | undefined>) {}
+    private readonly askUser?: (question: string) => Promise<string | undefined>,
+    private readonly onMemoryEdit?: () => void) {}
 
   private async withToken<T>(run: (token: vscode.CancellationToken) => Thenable<T>) {
     const source = new vscode.CancellationTokenSource();
@@ -295,6 +296,7 @@ export class WorkspaceTools {
       change.insert(uri, new vscode.Position(0, 0), content);
       this.signal.throwIfAborted();
       if (!await vscode.workspace.applyEdit(change)) throw new Error("VS Code could not create the file. It may already exist.");
+      if (exempt) this.onMemoryEdit?.();
       const document = await vscode.workspace.openTextDocument(uri);
       review?.created(document, content);
       const saved = await document.save();
@@ -324,6 +326,7 @@ export class WorkspaceTools {
     const apply = () => vscode.workspace.applyEdit(change);
     const edited = review ? await review.replace(document, index, index + excerpt.length, applied, apply) : await apply();
     if (!edited) throw new Error("VS Code rejected the edit. Read the file again before retrying.");
+    if (exempt && excerpt !== applied) this.onMemoryEdit?.();
     const saved = !wasDirty && await document.save();
     review?.reveal(document, position.line);
     return {

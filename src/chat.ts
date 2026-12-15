@@ -58,6 +58,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private pendingReferences: string[] = [];
   private edit?: { target: TurnTarget; older: boolean; attachment?: Attachment };
   private activeTurn?: string;
+  private activeReview?: string;
   private activeContext?: ContextUsage;
   private activeRiperPhase?: RiperRole | "execute";
   private contextVersion = 0;
@@ -65,8 +66,10 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
   private conversation: string;
   private readonly workspace: string;
   private summaryCache?: SummaryCache;
-  private runPhase?: "reply" | "memory";
-  private get busy() { return this.runPhase !== undefined; }
+  private busy = false;
+  // Tabs share memory files, but each tab owns cancellation of its queued and running reviews.
+  private readonly memoryQueue: SubagentQueue;
+  private readonly reviews = new Set<AbortController>();
   private disposed = false;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly store: Store, private readonly models: ModelManager,
@@ -75,6 +78,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const root = vscode.workspace.workspaceFile ?? vscode.workspace.workspaceFolders?.[0]?.uri;
     this.workspace = root?.toString() ?? "no-workspace";
     this.conversation = conversation ?? randomUUID();
+    this.memoryQueue = owner?.memoryQueue ?? new SubagentQueue(() => 1);
     this.subagentQueue = owner?.subagentQueue ?? new SubagentQueue(() =>
       vscode.workspace.getConfiguration("prophet").get("agent.maxConcurrentSubagents", defaultSubagentConcurrency));
     if (!owner) {
@@ -333,6 +337,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     for (const tab of this.tabs.values()) tab.dispose();
     this.disposed = true;
     this.active?.abort();
+    for (const review of this.reviews) review.abort();
   }
 
   refresh(accepted = false, draft?: string) {
@@ -365,7 +370,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       type: "state", models, tabs, autoApprove: this.autoApproveTerminal(), pendingQuestion: this.questions[0]?.prompt,
       immediateCommands: [...builtinCommands.filter(item => item.immediate).map(item => item.name),
         ...(task ? ["riper-links"] : [])], overflow: this.overflow(), selected: this.models.selected("chat")?.id,
-      conversation: this.conversation, title: current?.title, busy: this.busy, runPhase: this.runPhase, accepted, hasHistory: conversations.length > 0,
+      conversation: this.conversation, title: current?.title, busy: this.busy, reviewingMemory: this.reviews.size > 0, accepted, hasHistory: conversations.length > 0,
       images: this.attachment?.images, attachment: this.attachment?.label,
       referenceTokens: this.attachment?.references?.map(ref => ref.token) ?? [], pendingReferences: this.pendingReferences,
       activeTurn: this.activeTurn, contextUsage: this.activeContext ?? last?.usage, contextScope, riper, draft,
@@ -620,7 +625,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         let record;
         try { record = this.store.turnTrace(this.conversation, message.id); }
         catch { /* An unreadable record is retryable and must not block the rest of the timeline. */ }
-        this.post({ type: "trace-turn", conversation: this.conversation, id: message.id, record });
+        this.post({ type: "trace-turn", conversation: this.conversation, id: message.id, record, activeReview: this.activeReview });
         return;
       }
       case "trace-call": {
@@ -950,7 +955,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     if (!folder || !vscode.workspace.isTrusted) throw new Error(t("ext.chat.riper.workspace"));
     const key = this.riperKey();
     const binding = this.store.preference(key);
-    this.runPhase = "reply";
+    this.busy = true;
     this.post({ type: "chat-action", conversation: this.conversation, question });
     this.refresh();
     try {
@@ -966,13 +971,30 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       }
       this.post({ type: "notice", text: t(corrected === original ? "ext.chat.riper.linksUnchanged" : "ext.chat.riper.linksFixed") });
     } finally {
-      this.runPhase = undefined;
+      this.busy = false;
       (this.owner ?? this).refreshAll();
     }
   }
 
-  private async send(question: string, memory?: MemoryReview): Promise<void> {
-    const invocation = slashInvocation(question);
+  private async enqueueReview(review: MemoryReview) {
+    const abort = new AbortController();
+    this.reviews.add(abort);
+    try {
+      await this.memoryQueue.run(abort.signal, async () => {
+        if (this.disposed || !vscode.workspace.isTrusted || !vscode.workspace.workspaceFolders?.some(
+          item => item.uri.toString() === review.folder.uri.toString())) return;
+        await this.send(t("ext.chat.memory.request"), { ...review, abort });
+      });
+    } catch (error) {
+      if (!abort.signal.aborted) console.warn("Prophet memory review failed", error);
+    } finally {
+      this.reviews.delete(abort);
+      if (!this.disposed && !this.busy && !this.reviews.size) this.refresh();
+    }
+  }
+
+  private async send(question: string, memory?: MemoryReview & { abort: AbortController }): Promise<void> {
+    const invocation = memory ? undefined : slashInvocation(question);
     const builtin = builtinCommands.find(command => command.name === invocation?.name);
     if (builtin && builtin.name !== "riper" && invocation?.args) throw new Error(t("ext.chat.error.commandArgs", { name: builtin.name }));
     if (builtin?.immediate) {
@@ -990,7 +1012,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       else this.settings.show();
       return;
     }
-    if (this.busy) return;
+    if (!memory && this.busy) return;
     let task = memory ? undefined : parseRiperTask(this.store.preference(this.riperKey()));
     const riper = memory ? undefined : riperCommand(question, Boolean(task));
     const startTask = riper && riper.name === "riper" && !task;
@@ -1031,12 +1053,14 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
     const preparation = { feedback: riper ? undefined : question, startPlan: planTask };
     const firstPhase = preparing ? riperPreparationStart(task?.phase ?? "research", preparation).phase : undefined;
     let taskDocument: string | undefined;
-    const abort = new AbortController();
-    this.active = abort;
-    this.activeRiperPhase = auditTask ? "review" : firstPhase && firstPhase !== "awaiting-plan" && firstPhase !== "ready" ? firstPhase
-      : executing ? "execute" : undefined;
-    this.runPhase = memory ? "memory" : "reply";
-    this.refresh();
+    const abort = memory?.abort ?? new AbortController();
+    if (!memory) {
+      this.active = abort;
+      this.activeRiperPhase = auditTask ? "review" : firstPhase && firstPhase !== "awaiting-plan" && firstPhase !== "ready" ? firstPhase
+        : executing ? "execute" : undefined;
+      this.busy = true;
+      this.refresh();
+    }
     let turn: string | undefined;
     let followUp: MemoryReview | undefined;
     let answer = "";
@@ -1176,11 +1200,13 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           if (this.questions.length === 1) this.refresh();
         });
       };
-      abort.signal.addEventListener("abort", () => {
+      if (!memory) abort.signal.addEventListener("abort", () => {
         const pending = this.questions.splice(0);
         for (const question of pending) question.resolve(); // WorkspaceTools rethrows the abort.
         if (pending.length) this.refresh();
       }, { once: true });
+      let memoryEdited = false;
+      const onMemoryEdit = () => { memoryEdited = true; };
       tools = folder && workspaceDefinitions ? new WorkspaceTools(folder, abort.signal, this.review, workspaceDefinitions, skills, autoApprove,
         (delegation, taskId) => {
           const { task } = delegation;
@@ -1203,7 +1229,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
             }
             entry.modelLabel = selected.label;
             const childWorkspaceTools = new WorkspaceTools(folder, abort.signal, this.review,
-              workspaceDefinitions.filter(tool => tool.name !== "run_subagent" && tool.name !== "run_temporary_subagent" && tool.name !== "wait_subagent"), skills, autoApprove, undefined, undefined, askUser);
+              workspaceDefinitions.filter(tool => tool.name !== "run_subagent" && tool.name !== "run_temporary_subagent" && tool.name !== "wait_subagent"), skills, autoApprove, undefined, undefined, askUser, onMemoryEdit);
             const childTools = executing ? riperTools(childWorkspaceTools, true) : childWorkspaceTools;
             if (executing) childSystem += "\n\nThis assignment is part of RIPER-5 EXECUTE. Work only on the delegated task, in the bound workspace and on the existing branch. Do not edit Prophet's managed task record.";
             const childContext = assembleTurnContext(skillInput ? [skillInput] : [], { ...sessionInput, subagents: null });
@@ -1234,7 +1260,7 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           if (!indices.length) return;
           timeline.push({ kind: "subagent-join", indices });
           if (save("running")) invalidateTrace();
-        }, askUser) : undefined;
+        }, askUser, onMemoryEdit) : undefined;
       const workspaceTools = tools;
       const agentTools: Parameters<typeof runAgent>[5] = memory && workspaceTools ? memoryTools(workspaceTools, memory.folder) : chatIds.size && definitions ? {
         definitions,
@@ -1266,11 +1292,14 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       agent = startedTurn.trace ?? agent;
       trace = agent;
       turn = startedTurn.id;
-      this.activeTurn = turn;
-      if (!memory) this.attachment = this.edit?.attachment;
-      this.edit = undefined;
-      this.refresh(!memory);
-      this.owner?.saveTabs();
+      if (memory) this.activeReview = turn;
+      else {
+        this.activeTurn = turn;
+        this.attachment = this.edit?.attachment;
+        this.edit = undefined;
+        this.refresh(true);
+        this.owner?.saveTabs();
+      }
       const appendTask = async (title: string, body: string, phase: RiperTaskState["phase"], source?: "user", waiting?: RiperWaiting) => {
         abort.signal.throwIfAborted();
         if (!folder || !task || taskDocument === undefined) throw new Error(t("ext.chat.riper.workspace"));
@@ -1353,16 +1382,16 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
         summaryCache: memory ? undefined : this.summaryCache, onCache: cache => { if (!memory) this.summaryCache = cache; },
         onSummary: () => {
           omitted = t("ext.chat.summarized");
-          this.post({ type: "notice", text: omitted });
+          if (!memory) this.post({ type: "notice", text: omitted });
         },
         callLog: modelLog(), onRequest: request => {
-          onRequest(request, undefined, this.activeRiperPhase, beginsExecution ? true : undefined);
+          onRequest(request, undefined, memory ? undefined : this.activeRiperPhase, beginsExecution ? true : undefined);
           beginsExecution = false;
         },
-        onContext: this.activeRiperPhase || task ? undefined : usage => this.reportContext(turn, usage),
+        onContext: memory || this.activeRiperPhase || task ? undefined : usage => this.reportContext(turn, usage),
         onOmitted: count => {
           omitted = t(count === 1 ? "ext.chat.omittedOne" : "ext.chat.omitted", { count });
-          this.post({ type: "notice", text: omitted, warning: true });
+          if (!memory) this.post({ type: "notice", text: omitted, warning: true });
         },
         onText: delta => {
           answer += delta;
@@ -1394,14 +1423,14 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
           this.store.discardMemoryTurn(conversation, turn, memory.turn);
         } else if (!summarizeNow) {
           if (answer.trim()) void this.updateAutomaticTitle(conversation, turn, model, question);
-          if (!task && builtin?.name !== "init" && folder && workspaceTools && vscode.workspace.isTrusted
+          if (!memoryEdited && !task && builtin?.name !== "init" && folder && workspaceTools && vscode.workspace.isTrusted
             && vscode.workspace.workspaceFolders?.some(item => item.uri.toString() === folder.uri.toString())) {
             followUp = { turn, folder, model, sessionInput };
           }
         }
       }
-      if (!saved) this.notice(new Error(t("ext.chat.error.changedWindow")));
-      else if (omitted) this.post({ type: "notice", text: "" });
+      if (!saved && !memory) this.notice(new Error(t("ext.chat.error.changedWindow")));
+      else if (omitted && !memory) this.post({ type: "notice", text: "" });
     } catch (error) {
       if (isolated) this.post({ type: "notice", text: "" });
       const interrupted = abort.signal.aborted;
@@ -1410,19 +1439,24 @@ export class Chat implements vscode.WebviewViewProvider, vscode.Disposable {
       await tools?.collectBackground();
       const saved = save(stopped ? "cancelled" : interrupted ? "interrupted" : "failed", interrupted ? undefined
         : error instanceof Error ? error.message : t("ext.chat.error.modelFailed"));
-      if (!saved) this.notice(new Error(t("ext.chat.error.changedWindow")));
+      if (memory) {
+        if (!turn && !interrupted) console.warn("Prophet memory review could not start", error);
+      } else if (!saved) this.notice(new Error(t("ext.chat.error.changedWindow")));
       else if (!turn && !interrupted) this.notice(error);
     } finally {
       clearTimeout(flushTimer);
-      this.active = undefined;
-      this.activeTurn = undefined;
-      this.activeContext = undefined;
-      this.activeRiperPhase = undefined;
-      this.runPhase = undefined;
-      if (!followUp) (this.owner ?? this).refreshAll();
-      if (memory && turn) invalidateTrace(); // Also refresh the parent after the no-op child row was removed.
+      if (memory) {
+        this.activeReview = undefined;
+        if (turn) invalidateTrace();
+      } else {
+        this.active = undefined;
+        this.activeTurn = undefined;
+        this.activeContext = undefined;
+        this.activeRiperPhase = undefined;
+        this.busy = false;
+        if (followUp && !this.disposed) void this.enqueueReview(followUp);
+        (this.owner ?? this).refreshAll();
+      }
     }
-    // Hand off before yielding the composer; a memory review never schedules another review.
-    if (followUp) await this.send(t("ext.chat.memory.request"), followUp);
   }
 }

@@ -22,7 +22,7 @@ const assemblyColumns = `id, sequence, json_extract(agent, '$.sessionInput') AS 
     SELECT json_group_array(json(j.value)) FROM json_each(agent, '$.inputContext') j
     WHERE json_extract(j.value, '$.source') IN ('skills', 'skill_catalog', 'subagents')
   ) END AS catalogs`;
-// Legacy reviews already carry this tag. Keep the physical sequence for writes and edit guards.
+// Physical sequence orders writes; hidden review branches must not move the edit guard.
 const visibleTurn = `json_type(agent, '$.memorySource') IS NOT 'text'`;
 const hasAssembly = `(json_type(agent, '$.sessionInput') = 'object' OR json_type(agent, '$.inputSystem') = 'text')
   AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0 AND ${visibleTurn}`;
@@ -330,7 +330,7 @@ export class Store {
   }
 
   headTurnId(conversation: string): string | undefined {
-    return this.db.prepare("SELECT id FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT 1")
+    return this.db.prepare(`SELECT id FROM turns WHERE conversation = ? AND ${visibleTurn} ORDER BY sequence DESC LIMIT 1`)
       .get(conversation)?.id as string | undefined;
   }
 
@@ -412,7 +412,7 @@ export class Store {
     const previous = prior && assemblyRecord(prior);
     const owners = new Map<string, SessionInputRecord | undefined>();
     const owner = (from: string) => {
-      if (!owners.has(from)) owners.set(from, this.readAssemblyRecord(conversation, from, sequence));
+      if (!owners.has(from)) owners.set(from, this.readAssemblyRecord(conversation, from, sequence)?.input);
       return owners.get(from);
     };
     return sessionSources.flatMap<SessionChange>(source => {
@@ -479,13 +479,16 @@ export class Store {
 
   private projectRecord(conversation: string, id: string, visibleOnly: boolean) {
     const row = this.db.prepare(`
-      SELECT sequence, question, agent, answer, status, error,
-        (SELECT COUNT(*) FROM turns WHERE conversation = t.conversation AND sequence <= t.sequence AND ${visibleTurn}) AS visibleSequence,
-        json_array_length(attachment, '$.images') AS imageCount
-      FROM turns t WHERE conversation = ? AND id = ? ${visibleOnly ? `AND ${visibleTurn}` : ""}
+      SELECT t.question, t.agent, t.answer, t.status, t.error, parent.sequence AS parentSequence,
+        (SELECT COUNT(*) FROM turns WHERE conversation = t.conversation AND sequence <= parent.sequence AND ${visibleTurn}) AS visibleSequence,
+        json_array_length(t.attachment, '$.images') AS imageCount
+      FROM turns t JOIN (SELECT id, conversation, sequence FROM turns WHERE ${visibleTurn}) parent
+        ON parent.conversation = t.conversation AND parent.id = ${visibleOnly ? "t.id" : "json_extract(t.agent, '$.memorySource')"}
+      WHERE t.conversation = ? AND t.id = ?
     `).get(conversation, id);
     if (!row) return undefined;
-    const sequence = Number(row.sequence);
+    // A review compares against its parent, even if it was queued behind later turns.
+    const sequence = Number(row.parentSequence) + (visibleOnly ? 0 : 1);
     const trace = decodeAgent(row.agent);
     const record = trace && !trace.summaryOnly ? trace.sessionInput ?? legacySessionRecord(trace) : undefined;
     const visibleSequence = Number(row.visibleSequence);
@@ -516,24 +519,28 @@ export class Store {
     const row = this.db.prepare(`
       SELECT t.question, t.attachment, t.sequence FROM turns t
       JOIN conversations c ON c.id = t.conversation
-      WHERE c.workspace = ? AND c.id = ? AND t.id = ? AND ${visibleTurn} AND ? = (
-        SELECT id FROM turns WHERE conversation = c.id ORDER BY sequence DESC LIMIT 1
-      )
-    `).get(workspace, conversation, target.id, target.head);
-    if (!row) throw new Error("This conversation changed in another window. Review the latest messages and try again.");
+      WHERE c.workspace = ? AND c.id = ? AND t.id = ? AND ${visibleTurn}
+    `).get(workspace, conversation, target.id);
+    if (!row || this.headTurnId(conversation) !== target.head) throw new Error("This conversation changed in another window. Review the latest messages and try again.");
     return {
       question: String(row.question), attachment: decodeAttachment(row.attachment),
       sequence: Number(row.sequence),
     };
   }
 
-  private removeTurns(conversation: string, sequence: number) {
+  private removeTurns(conversation: string, target: number | string) {
+    // Rewind by visible ancestry, not insertion time: a queued review may belong to a surviving parent.
+    const where = typeof target === "string" ? "conversation = ? AND id = ?" : `conversation = ? AND sequence >= ?
+      AND (${visibleTurn} OR json_extract(agent, '$.memorySource') IN (
+        SELECT id FROM turns WHERE conversation = ? AND sequence >= ? AND ${visibleTurn}
+      ))`;
+    const args = typeof target === "string" ? [conversation, target] : [conversation, target, conversation, target];
     this.db.prepare(`
       INSERT INTO calls (kind, modelLabel, status, input, output, cached, cacheWrite, duration)
       SELECT 'chat', modelLabel, status, input, output, cached, cacheWrite, duration FROM turns
-      WHERE conversation = ? AND sequence >= ? AND duration IS NOT NULL
-    `).run(conversation, sequence);
-    this.db.prepare("DELETE FROM turns WHERE conversation = ? AND sequence >= ?").run(conversation, sequence);
+      WHERE ${where} AND duration IS NOT NULL
+    `).run(...args);
+    this.db.prepare(`DELETE FROM turns WHERE ${where}`).run(...args);
   }
 
   hasWorkspaceMemory(conversation: string, folder: string, before?: string) {
@@ -548,6 +555,10 @@ export class Store {
     const cutoff = before === undefined ? Number.MAX_SAFE_INTEGER : Number(this.db.prepare(
       "SELECT sequence FROM turns WHERE conversation = ? AND id = ?",
     ).get(conversation, before)?.sequence ?? 0);
+    return this.lifecycleBefore(conversation, current, cutoff);
+  }
+
+  private lifecycleBefore(conversation: string, current: ModelProfile, cutoff: number): ContextMessage[] {
     const lastTurn = (complete: boolean) => this.db.prepare(`
       SELECT sequence, json_extract(agent, '$.modelProfile') AS profile FROM turns
       WHERE conversation = ? AND sequence < ? AND ${visibleTurn} AND COALESCE(json_extract(agent, '$.summaryOnly'), 0) = 0
@@ -582,8 +593,11 @@ export class Store {
       SELECT id, question, attachment, agent, answer, status FROM turns
       WHERE conversation = ? AND ${visibleTurn} AND status IN ('complete', 'failed')
         AND (? IS NULL OR sequence < (SELECT sequence FROM turns WHERE conversation = ? AND id = ?))
+        AND (? IS NULL OR sequence <= (SELECT sequence FROM turns WHERE conversation = ? AND id = ?
+          AND ${visibleTurn} AND status = 'complete'))
       ORDER BY sequence
-    `).all(conversation, before ?? null, conversation, before ?? null).flatMap<Message>(row => {
+    `).all(conversation, before ?? null, conversation, before ?? null,
+      reviewSource ?? null, conversation, reviewSource ?? null).flatMap<Message>(row => {
       const trace = decodeAgent(row.agent);
       if (trace?.riperIsolated) return [];
       const agent = includeTools ? trace : undefined;
@@ -618,15 +632,21 @@ export class Store {
 
   discardMemoryTurn(conversation: string, id: string, source: string): boolean {
     return this.transaction(() => {
-      const head = this.db.prepare(`SELECT id, sequence, status, answer, agent
-        FROM turns WHERE conversation = ? ORDER BY sequence DESC LIMIT 1`).get(conversation);
-      if (!head || head.id !== id || head.status !== "complete") return false;
-      const trace = decodeAgent(head.agent);
+      const review = this.db.prepare(`SELECT answer, agent FROM turns WHERE conversation = ? AND id = ?
+        AND status = 'complete' AND json_extract(agent, '$.memorySource') = ?
+        AND sequence > (SELECT sequence FROM turns WHERE conversation = ? AND id = ? AND ${visibleTurn} AND status = 'complete')`)
+        .get(conversation, id, source, conversation, source);
+      if (!review) return false;
+      const trace = decodeAgent(review.agent);
       if (!trace || trace.memorySource !== source || !memoryReadsResolved(trace.activity)) return false;
       // The displayed answer can include commentary from earlier tool iterations. Only the final reply decides.
       const final = trace.messages.at(-1);
-      const decision = final ? (final.role === "assistant" && !final.calls?.length ? final.content : "") : String(head.answer);
+      const decision = final ? (final.role === "assistant" && !final.calls?.length ? final.content : "") : String(review.answer);
       if (decision.trim() !== memoryUnchanged) return false;
+      // A legacy assembly may still depend on this review's stored content.
+      if (this.db.prepare(`SELECT 1 FROM turns, json_each(agent, '$.sessionInput') entry
+        WHERE conversation = ? AND turns.sequence > (SELECT sequence FROM turns WHERE id = ?)
+          AND json_extract(entry.value, '$.from') = ? LIMIT 1`).get(conversation, id, id)) return false;
       // Snapshot while the review still owns its calls and input assembly references.
       const record = this.projectRecord(conversation, id, false);
       if (!record) throw new Error("Missing memory review record.");
@@ -636,30 +656,38 @@ export class Store {
         .run(source, messages.length ? JSON.stringify(messages) : null, JSON.stringify(record), conversation, id);
       this.db.prepare(`INSERT INTO archived_review_payloads (id, review, sequence, kind, summary, payload)
         SELECT id, turn, sequence, kind, summary, payload FROM model_call_details WHERE turn = ? AND payload IS NOT NULL`).run(id);
-      this.removeTurns(conversation, Number(head.sequence));
+      this.removeTurns(conversation, id);
       return true;
     });
   }
 
   private readAssemblyRecord(conversation: string, id: string, before: number) {
-    const row = this.db.prepare(`SELECT ${assemblyColumns} FROM turns
+    const row = this.db.prepare(`SELECT ${assemblyColumns}, ${visibleTurn} AS visible FROM turns
       WHERE conversation = ? AND id = ? AND sequence < ?`).get(conversation, id, before);
-    return row && assemblyRecord(row);
+    return row && { input: assemblyRecord(row), visible: Boolean(row.visible) };
   }
 
-  private prepareSessionInput(conversation: string, candidate: SessionInput) {
+  private prepareSessionInput(conversation: string, candidate: SessionInput, cutoff: number) {
     const last = this.db.prepare(`SELECT ${assemblyColumns} FROM turns
-      WHERE conversation = ? AND ${hasAssembly} ORDER BY sequence DESC LIMIT 1`).get(conversation);
+      WHERE conversation = ? AND sequence < ? AND ${hasAssembly} ORDER BY sequence DESC LIMIT 1`).get(conversation, cutoff);
     const prior = last && assemblyRecord(last);
     if (!last || !prior) return recordSessionInput(candidate, undefined, () => undefined);
     const records = new Map<string, SessionInputRecord>();
-    return recordSessionInput(candidate, { id: String(last.id), input: prior }, id => {
+    const hidden = new Set<string>();
+    const session = recordSessionInput(candidate, { id: String(last.id), input: prior }, id => {
       const saved = records.get(id);
       if (saved) return saved;
-      const input = this.readAssemblyRecord(conversation, id, Number(last.sequence));
-      if (input) records.set(id, input);
-      return input;
+      const owner = this.readAssemblyRecord(conversation, id, Number(last.sequence));
+      if (owner && !owner.visible) hidden.add(id);
+      if (owner?.input) records.set(id, owner.input);
+      return owner?.input;
     });
+    // Resolve legacy references for comparison, but never propagate a hidden owner.
+    for (const source of sessionSources) {
+      const entry = session.record[source];
+      if ("from" in entry && hidden.has(entry.from)) session.record[source] = { content: candidate[source] };
+    }
+    return session;
   }
 
   beginTurn(workspace: string, conversation: string, question: string, attachment: Attachment | undefined, model: Model,
@@ -667,22 +695,31 @@ export class Store {
       autoTitle?: boolean; validateInput?: (context: readonly ContextMessage[], system: string | undefined, sessionContext: readonly ContextMessage[]) => void } = {}) {
     const title = Array.from(question.trim().replace(/\s+/g, " ")).slice(0, 70).join("") || (attachment?.images?.length ? "Image message" : "");
     return this.transaction(() => {
-      if (options.replace) this.removeTurns(conversation, this.target(workspace, conversation, options.replace).sequence);
+      let cutoff = Number.MAX_SAFE_INTEGER;
       if (options.memorySource !== undefined) {
-        this.target(workspace, conversation, { id: options.memorySource, head: options.memorySource });
+        if (options.replace) throw new Error("A memory review cannot replace a conversation turn.");
+        const parent = this.db.prepare(`SELECT t.sequence FROM turns t JOIN conversations c ON c.id = t.conversation
+          WHERE c.workspace = ? AND c.id = ? AND t.id = ? AND ${visibleTurn} AND t.status = 'complete'`)
+          .get(workspace, conversation, options.memorySource);
+        if (!parent) throw new Error("The completed memory review source is no longer available.");
+        cutoff = Number(parent.sequence) + 1;
+      } else if (options.replace) {
+        this.removeTurns(conversation, this.target(workspace, conversation, options.replace).sequence);
       }
       this.db.prepare("INSERT OR IGNORE INTO conversations (id, workspace, title, updated, autoTitleTurn) VALUES (?, ?, ?, ?, ?)")
         .run(conversation, workspace, title, Date.now(), options.autoTitle ? "" : null);
       const updated = this.db.prepare("UPDATE conversations SET updated = ? WHERE id = ? AND workspace = ?")
         .run(Date.now(), conversation, workspace);
       if (!updated.changes) throw new Error("This conversation belongs to a different workspace.");
-      // A new request can resume a conversation left open in another extension host.
-      this.db.prepare("UPDATE turns SET status = 'interrupted' WHERE conversation = ? AND status = 'running'")
-        .run(conversation);
+      // Only foreground requests supersede a running foreground turn in another host.
+      if (options.memorySource === undefined) {
+        this.db.prepare(`UPDATE turns SET status = 'interrupted' WHERE conversation = ? AND status = 'running' AND ${visibleTurn}`)
+          .run(conversation);
+      }
       const profile = options.trace && modelProfile(model);
-      const lifecycle = profile && !options.trace?.summaryOnly ? this.turnLifecycle(conversation, profile) : [];
+      const lifecycle = profile && !options.trace?.summaryOnly ? this.lifecycleBefore(conversation, profile, cutoff) : [];
       const session = options.trace && !options.trace.summaryOnly && options.sessionInput
-        ? this.prepareSessionInput(conversation, options.sessionInput) : undefined;
+        ? this.prepareSessionInput(conversation, options.sessionInput, cutoff) : undefined;
       const initial: AgentTrace | undefined = options.trace ?? (options.memorySource !== undefined
         ? { input: question, messages: [], activity: [] } : undefined);
       const trace = initial && { ...initial, modelProfile: profile, memorySource: options.memorySource,

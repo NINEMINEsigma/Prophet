@@ -35,6 +35,27 @@ const config = (path, protocol, options) => modelDraft({
 const messages = [{ role: "user", content: "Question" }];
 const events = (...payloads) => payloads.map(data => `data: ${typeof data === "string" ? data : JSON.stringify(data)}\r\n\r\n`).join("");
 
+test("provider failures show safe details without requiring detailed logging", async () => {
+  const error = { code: "invalid_value", param: "temperature", message: "Unsupported setting for private-key" };
+  for (const [protocol, status, body] of [
+    ["openai-chat", 400, JSON.stringify({ error })],
+    ["anthropic", 200, JSON.stringify({ type: "error", error })],
+    ["openai-responses", 200, events({ type: "response.failed", response: { error } })],
+  ]) {
+    const path = `/failure-${protocol}`;
+    fixtures.set(path, (_, response) => {
+      response.writeHead(status);
+      response.end(body);
+    });
+    await assert.rejects(generate(config(path, protocol), { apiKey: "private-key" }, messages, ""), failure => {
+      assert.match(failure.message, /invalid_value · temperature · Unsupported setting for \[redacted\]/);
+      assert.doesNotMatch(failure.message, /private-key/);
+      if (status === 400) assert.match(failure.message, /HTTP 400/);
+      return true;
+    });
+  }
+});
+
 test("the next Agent request sees the previous HTTP failure and model switch without raw details", async () => {
   const store = new Store(":memory:");
   const conversation = "lifecycle-fixture";

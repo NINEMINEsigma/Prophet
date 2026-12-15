@@ -221,16 +221,21 @@ function isModelEvent(protocol: ModelDraft["protocol"], data: Record<string, unk
 
 export class MediaRequestError extends Error {}
 
-function mediaDiagnostic(raw: string, secret: Credentials) {
-  let detail = raw.trim();
-  if (!detail || detail.startsWith("<")) return "";
-  if (/^[{[]/.test(detail)) {
+function serviceDiagnostic(raw: string | Record<string, unknown>, secret: Credentials) {
+  let detail = text(raw).trim();
+  if (detail.startsWith("<")) return "";
+  if (typeof raw !== "string" || /^[{[]/.test(detail)) {
+    let data: Record<string, unknown>;
     try {
-      const data = asObject(JSON.parse(detail));
-      const error = asObject(data.error);
-      detail = [error.code, error.param, error.message ?? data.message ?? data.error ?? data.detail]
-        .filter(value => typeof value === "string").join(" · ");
+      data = typeof raw === "string" ? asObject(JSON.parse(detail)) : raw;
     } catch { return ""; }
+    const response = asObject(data.response);
+    const failure = response.error ?? data.error;
+    const error = asObject(failure);
+    const message = text(error.message) || text(failure) || text(response.message) || text(data.message)
+      || text(error.detail) || text(data.detail);
+    const fields = [error.type, error.code ?? data.code, error.param ?? data.param, message];
+    detail = [...new Set(fields.filter(value => typeof value === "number" || text(value).trim()))].join(" · ");
   }
   for (const value of [secret.apiKey, ...Object.values(secret.headers ?? {})]) {
     if (value) detail = detail.replaceAll(value, "[redacted]");
@@ -327,7 +332,8 @@ async function generateResponse(
   };
   const rejectError = (data: Record<string, unknown>, kind?: string) => {
     if (data.error || kind === "error" || kind === "response.failed" || data.status === "failed") {
-      throw new Error("The model service reported a generation error. Check the model configuration and service logs.");
+      const detail = serviceDiagnostic(data, secret);
+      throw new Error(detail ? `Model service error: ${detail}` : "The model service reported a generation error without details.");
     }
   };
 
@@ -448,17 +454,16 @@ async function generateResponse(
     recording?.response(response.status);
     if (!response.ok || !response.body) {
       const mediaFailure = [400, 413, 415, 422].includes(response.status) && messages.some(m => m.role === "tool" && m.video);
+      const raw = response.body ? await recordHttpFailure(response.body, !mediaFailure && recording?.detailed ? recording : undefined, signal) : "";
+      const detail = serviceDiagnostic(raw, secret);
       if (mediaFailure) {
-        const raw = response.body ? await recordHttpFailure(response.body, undefined, signal) : "";
-        const detail = mediaDiagnostic(raw, secret);
         if (recording?.detailed && detail) recording.chunk(Buffer.from(detail));
         throw new MediaRequestError(`${model.protocol} HTTP ${response.status} on request containing video.${detail ? ` Service diagnostic (untrusted): ${detail}` : ""}`);
       }
-      if (recording?.detailed && response.body) await recordHttpFailure(response.body, recording, signal);
-      else void response.body?.cancel().catch(() => undefined);
-      throw new Error(response.status >= 300 && response.status < 400
-        ? "The endpoint redirected the request. Configure its final URL."
-        : `The model endpoint returned HTTP ${response.status}.`);
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error("The endpoint redirected the request. Configure its final URL.");
+      }
+      throw new Error(`The model endpoint returned HTTP ${response.status}${detail ? `: ${detail}` : "."}`);
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

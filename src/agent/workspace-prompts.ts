@@ -3,7 +3,7 @@ import * as vscode from "vscode";
 import { asObject } from "../models";
 import type { ToolDefinition } from "../provider-tools";
 import { memoryRegions } from "./memory-tools";
-import { defaultMemoryUpdatePrompt, legacyMemoryUpdatePrompt } from "./memory-update-prompt";
+import { defaultMemoryUpdatePrompt, legacyMemoryUpdatePrompt, memoryRegionGuide, previousMemoryUpdatePrompt } from "./memory-update-prompt";
 import { defaultSummaryPrompt } from "./summary-prompt";
 import { agentPrompt } from "./prompt";
 import { defaultSubagentTemplates, loadSubagents } from "./subagents";
@@ -50,7 +50,8 @@ export async function workspaceAgentInstructions(folder: vscode.WorkspaceFolder)
 
 export const memoryInstructions = [
   "This folder shares long-term Markdown memory across Prophet chats in .prophet/memory. The initial workspace memory snapshot in a user message is historical reference data. Check it against the current request.",
-  "Use profile for stable preferences, people for relationships, topics for project knowledge, lessons for verified methods, and events for dated commitments and their status. Keep core reminders and detail references in each region's MEMORY.md. Read only relevant details/*.md files on demand.",
+  memoryRegionGuide,
+  "Keep core reminders and detail references in each region's MEMORY.md. Read only relevant details/*.md files on demand.",
   "Honor requests to remember, correct or forget information using the existing workspace file tools. Read the current files before editing. Save supporting details first, then update the summary with concise facts and paths. Consolidate stale entries, omit routine edit logs, and keep secrets and sensitive personal information out of shared memory.",
 ].join("\n");
 
@@ -166,7 +167,8 @@ async function migrateMemoryUpdatePrompt(folder: vscode.WorkspaceFolder, root: v
       (await statIfExists(file))?.type !== vscode.FileType.File) return;
   await inFolder(folder, file);
   const current = Buffer.from(await fs.readFile(file));
-  if (!current.equals(Buffer.from(legacyMemoryUpdatePrompt + "\n"))) return;
+  const saved = current.toString("utf8").replace(/\r\n/g, "\n");
+  if (![legacyMemoryUpdatePrompt, previousMemoryUpdatePrompt].some(prompt => saved === prompt + "\n")) return;
   if (vscode.workspace.textDocuments.some(doc => doc.isDirty && doc.uri.toString() === file.toString())) return;
   await fs.writeFile(file, Buffer.from(defaultMemoryUpdatePrompt + "\n"));
 }
